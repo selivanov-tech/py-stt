@@ -5,8 +5,8 @@ import types
 
 import pytest
 
-from stt_engines import ENGINES, build_engine, catalog, engine_status
-from stt_engines.media import upload_parts
+from stt_engines import ENGINES, build_engine, catalog, engine_status, media
+from stt_engines.media import time_slices, upload_parts
 
 
 class _FakeResponse:
@@ -365,3 +365,57 @@ def test_upload_parts_compresses_and_slices_real_audio(tmp_path):
         assert parts[0].offset_s == 0.0
         assert parts[1].offset_s > 0.0
         assert all(os.path.getsize(p.path) <= 40_000 for p in parts)
+
+
+def test_time_slices_passes_a_short_mp3_through(monkeypatch, tmp_path):
+    clip = tmp_path / "clip.mp3"
+    clip.write_bytes(b"\x00" * 1024)
+    monkeypatch.setattr(media, "audio_duration_s", lambda _path: 30.0)
+
+    def no_encode(_src, _dst):
+        raise AssertionError("a short mp3 must not be re-encoded")
+
+    monkeypatch.setattr(media, "_encode_for_upload", no_encode)
+
+    with time_slices(str(clip), chunk_s=120.0) as parts:
+        assert [(p.path, p.offset_s) for p in parts] == [(str(clip), 0.0)]
+
+
+def test_time_slices_re_encodes_a_short_non_mp3_clip(monkeypatch, tmp_path):
+    # nous labels every slice "mp3"; a short m4a sent as-is would carry a false label
+    clip = tmp_path / "voice.m4a"
+    clip.write_bytes(b"\x00" * 1024)
+    monkeypatch.setattr(media, "audio_duration_s", lambda _path: 30.0)
+    encoded: list[tuple[str, str]] = []
+
+    def fake_encode(src, dst):
+        encoded.append((src, str(dst)))
+        dst.write_bytes(b"mp3")
+        return str(dst)
+
+    monkeypatch.setattr(media, "_encode_for_upload", fake_encode)
+
+    with time_slices(str(clip), chunk_s=120.0) as parts:
+        assert len(parts) == 1
+        assert parts[0].offset_s == 0.0
+        assert parts[0].path.endswith(".mp3")
+        assert encoded == [(str(clip), parts[0].path)]
+
+
+@pytest.mark.skipif(not os.environ.get("STT_FFMPEG_TESTS"), reason="needs ffmpeg; set to enable")
+def test_time_slices_turns_a_short_m4a_into_real_mp3(tmp_path):
+    src = tmp_path / "tone.m4a"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+         "-c:a", "aac", str(src)],
+        check=True,
+    )  # fmt: skip
+
+    with time_slices(str(src), chunk_s=120.0) as parts:
+        assert len(parts) == 1
+        codec = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_name", "-of", "csv=p=0", parts[0].path],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        assert codec == "mp3"
