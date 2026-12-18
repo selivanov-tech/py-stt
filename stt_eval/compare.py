@@ -18,6 +18,7 @@ from pathlib import Path
 
 from stt_engines.media import audio_duration_s
 
+from .config import load_dotenv_if_present
 from .metrics import score
 
 
@@ -36,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out", default=None, help="output folder (default: runs/compare/...)")
     args = parser.parse_args(argv)
+
+    load_dotenv_if_present()  # paid engines read their API key from the environment
 
     audio = Path(args.audio).expanduser().resolve()
     if not audio.is_file():
@@ -85,16 +88,18 @@ def render_summary(
         f"- language hint: {language or 'none'}",
         "- no reference transcript: agreement shows how close engines are, not accuracy",
         "",
-        "| engine | model | words | inference s | wall s | x realtime | detected language |",
-        "|---|---|---|---|---|---|---|",
+        "| engine | model | words | inference s | wall s | x realtime | detected language | cost |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in ok:
         infer_s = r.get("latency_ms", 0) / 1000
         speed = f"{duration_s / infer_s:.1f}" if duration_s and infer_s else "?"
+        cost = r.get("cost_usd")
         lines.append(
             f"| {r['spec']} | {r.get('model') or ''} | {len(r['text'].split())} "
             f"| {infer_s:.1f} | {r['wall_ms'] / 1000:.1f} | {speed} "
-            f"| {r.get('detected_language') or '?'} |"
+            f"| {r.get('detected_language') or '?'} "
+            f"| {f'${cost:.4f}' if cost else 'free'} |"
         )
 
     if len(ok) > 1:
@@ -130,6 +135,7 @@ def _run_in_process(spec: str, audio: str, language: str | None) -> dict:
         "text": transcript.text,
         "detected_language": transcript.language,
         "latency_ms": int((time.perf_counter() - started) * 1000),
+        "cost_usd": transcript.cost_usd,
         "segments": [asdict(s) for s in transcript.segments],
     }
 
@@ -158,7 +164,12 @@ def _write_transcript(out_dir: Path, res: dict) -> None:
     (out_dir / f"{name}.txt").write_text(res["text"] + "\n", encoding="utf-8")
     segments = res.get("segments") or []
     if segments:
-        lines = [f"[{_clock(s['start'])}] {s['text']}" for s in segments]
+        lines = [
+            f"[{_clock(s['start'])}]"
+            + (f" {s['speaker']}:" if s.get("speaker") else "")
+            + f" {s['text']}"
+            for s in segments
+        ]
         (out_dir / f"{name}.timed.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

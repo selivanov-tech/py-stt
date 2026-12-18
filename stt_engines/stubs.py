@@ -41,9 +41,3 @@ class AssemblyAIEngine(_Stub):
     key = "assemblyai"
     default_model = "best"
     requirements = "pip install assemblyai + set ASSEMBLYAI_API_KEY"
-
-
-class ElevenLabsEngine(_Stub):
-    key = "elevenlabs"
-    default_model = "scribe_v1"
-    requirements = "pip install elevenlabs + set ELEVENLABS_API_KEY"

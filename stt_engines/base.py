@@ -9,6 +9,7 @@ class Segment:
     start: float  # seconds from the start of the audio
     end: float
     text: str
+    speaker: str | None = None  # only engines that diarize fill this
 
 
 @dataclass
@@ -16,6 +17,7 @@ class Transcript:
     text: str
     language: str | None = None  # language the engine detected (None if it can't)
     segments: list[Segment] = field(default_factory=list)
+    cost_usd: float | None = None  # what the provider billed, for paid engines
 
 
 class STTEngine(ABC):
@@ -27,6 +29,7 @@ class STTEngine(ABC):
     requirements: str = ""  # how to install / enable this engine
     languages: str = "en, ru"
     probe_module: str | None = None  # import name used to check availability
+    api_key_env: str | None = None  # env var a paid engine needs before it can run
     is_stub: bool = False
 
     def __init__(self, model: str | None = None):
