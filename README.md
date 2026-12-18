@@ -8,7 +8,7 @@ Python **3.11** (pinned in `.python-version`: the ML wheels — mlx, numba, ctra
 
 ## Status
 
-**Engines, worker and eval harness are built and tested; MLX Whisper and Parakeet run on real recordings.** faster-whisper, MLX Whisper and Parakeet (MLX) are real adapters, and all three return timed segments. `stt_eval.compare` runs several engines on one recording side by side. The scored eval on hand-transcribed EN/RU clips is still the next step. Five engines are registered as explicit stubs (they answer `501` from the worker and show as `stub` in `--list-engines`).
+**Engines, worker and eval harness are built and tested; MLX Whisper and Parakeet run on real recordings.** faster-whisper, MLX Whisper and Parakeet (MLX) are real adapters, and all three return timed segments. Three paid cloud adapters are real as well — ElevenLabs Scribe, the OpenAI transcription API, and audio-capable chat models through Nous Portal — and each reports what the provider billed. `stt_eval.compare` runs several engines on one recording side by side. The scored eval on hand-transcribed EN/RU clips is still the next step. Four engines are registered as explicit stubs (they answer `501` from the worker and show as `stub` in `--list-engines`).
 
 ## Packages
 
@@ -21,7 +21,7 @@ tests/         pytest, no models needed
 
 ### `stt_engines`
 
-One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `languages`, `probe_module`, `is_stub` and `transcribe(audio_path, language) -> Transcript(text, language, segments)`; a `Segment` is `start`, `end` (seconds) and `text`. Heavy imports stay inside `__init__` / `transcribe`, so a missing library never breaks the whole tool. `build_engine("mlx_whisper:large-v3")` parses `key[:model]`; `catalog()` lists every engine with its status (`available`, `not installed`, `stub`, `built-in`) for the worker's `/health` and `--list-engines`.
+One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `languages`, `probe_module`, `api_key_env`, `is_stub` and `transcribe(audio_path, language) -> Transcript(text, language, segments, cost_usd)`; a `Segment` is `start`, `end` (seconds), `text` and `speaker` (only engines that diarize fill it). Heavy imports stay inside `__init__` / `transcribe`, so a missing library never breaks the whole tool. `build_engine("mlx_whisper:large-v3")` parses `key[:model]`; `catalog()` lists every engine with its status (`available`, `not installed`, `no api key`, `stub`, `built-in`) for the worker's `/health` and `--list-engines`. An engine with `api_key_env` is paid: it reads its key from the environment and reports `no api key` until that variable is set, so a missing key shows up in the catalog instead of failing mid-run.
 
 | key | type | status | notes |
 |---|---|---|---|
@@ -29,16 +29,19 @@ One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `la
 | `faster_whisper` | local, CPU | ready | `FASTER_WHISPER_DEVICE` / `FASTER_WHISPER_COMPUTE` (default `cpu` / `int8`), default model `large-v3` |
 | `mlx_whisper` | local, Apple Silicon | ready | short names map to `mlx-community/*` repos; default `large-v3-turbo`; any HF repo accepted; one language per file (the hint, or detected from the first 30 s); `MLX_WHISPER_CONDITION_ON_PREVIOUS_TEXT=false` breaks repetition loops on long files |
 | `parakeet_mlx` | local, Apple Silicon | ready | `tdt-0.6b-v3` (default; 25 European languages incl. English and Russian, detects the language itself) or `tdt-0.6b-v2` (English); files longer than `PARAKEET_CHUNK_SECONDS` (120) are chunked with `PARAKEET_OVERLAP_SECONDS` (15); `<unk>` tokens are removed from the text, and the audio gets up to 7 ms of trailing zeros so parakeet-mlx's STFT never reads past its buffer (stale `inf` there once turned whole clips into `<unk>` runs) |
+| `elevenlabs` | cloud, paid | ready | Scribe: `scribe_v2` (default), `scribe_v2_medical`, `scribe_v1`; $0.22/hour, 5 GB per request; word timestamps grouped back into lines, speaker labels unless `ELEVENLABS_DIARIZE=false`; the cost is computed from the duration because the API reports no usage |
+| `openai` | cloud, paid | ready | `gpt-transcribe` (default, $0.0045/min, **returns no timestamps**), `whisper-1` (timed segments), `gpt-4o-transcribe-diarize` (segments with speakers, billed per audio token), `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`; 25 MB per request, so larger audio is re-encoded to 16 kHz mono mp3 and sliced only if that is still too big; the cost comes from the response's `usage` |
+| `nous` | cloud, paid | ready | Nous Portal has no `/audio/transcriptions` route (it answers 404), so this asks an audio-capable **chat** model instead: `mistralai/voxtral-small-24b-2507` (default), `openai/gpt-audio`, `openai/gpt-audio-mini`. Cost is exact — the gateway reports it per request. **No word timestamps and no speakers**: the audio is cut into `NOUS_CHUNK_SECONDS` (120) slices and each slice is dated by its own position, so timestamps are only that precise. `NOUS_TRANSCRIBE_PROMPT` overrides the instruction |
 | `whisper_cpp` | local | stub | |
 | `apple_speech` | local, macOS | stub | needs a small Swift helper |
-| `deepgram` · `assemblyai` · `elevenlabs` | cloud | stub | |
+| `deepgram` · `assemblyai` | cloud | stub | no account yet |
 
 The same engine code serves the worker and the eval, so the model that wins the eval is the one the worker runs.
 
 ### `stt_worker`
 
 - `GET /health` → registered engines, which ones are loaded, and `catalog` with each engine's status.
-- `POST /transcribe` with `{engine, model?, language?, audio_path | audio_url}` → `{text, engine, model, latency_ms, detected_language, audio_duration_s, segments}`. `audio_duration_s` comes from `ffprobe` (`null` without it); `latency_ms` counts inference only, not the wait for the lock.
+- `POST /transcribe` with `{engine, model?, language?, audio_path | audio_url}` → `{text, engine, model, latency_ms, detected_language, audio_duration_s, cost_usd, segments}`. `audio_duration_s` comes from `ffprobe` (`null` without it); `latency_ms` counts inference only, not the wait for the lock; `cost_usd` is `null` for local engines.
 - Engines are **cached by spec**: a model loads once and is reused. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
 - `audio_url` (http/https) is downloaded to a temp file and deleted after the call. An **SSRF guard** resolves the host first and rejects loopback, private, link-local, reserved and multicast addresses (cloud metadata included).
 - Error mapping: engine load failure → `400`, stub engine → `501`, transcription failure → `500`.
@@ -66,8 +69,14 @@ make compare AUDIO=~/Downloads/clip.m4a ENGINES=mlx_whisper,mlx_whisper:large-v3
 ```
 
 - Runs each engine on one recording: through go-stt's job queue with `--via <url>` (what `make compare` does, default `http://127.0.0.1:8080`), or in this process.
-- Writes `runs/compare/<audio>-<time>/` (git-ignored: transcripts of private audio): `<engine>.txt`, `<engine>.timed.txt` with one `[mm:ss.s] text` line per segment, `results.json`, and `summary.md` — words, inference and wall time, speed as × realtime, detected language, and WER / CER / similarity for every pair of engines.
+- Writes `runs/compare/<audio>-<time>/` (git-ignored: transcripts of private audio): `<engine>.txt`, `<engine>.timed.txt` with one `[mm:ss.s] text` line per segment (prefixed with the speaker when the engine diarizes), `results.json`, and `summary.md` — words, inference and wall time, speed as × realtime, detected language, cost, and WER / CER / similarity for every pair of engines.
 - There is no hand-written reference, so the pair numbers measure agreement between engines, not accuracy. Use them to find where engines disagree, then listen to those places.
+- Paid engines read their key from the environment or `.env`, which this command loads. A run that includes them spends real money, and `summary.md` shows what each one cost:
+
+```bash
+.venv/bin/python -m stt_eval.compare call.mp4 --language ru \
+  --engines mlx_whisper,elevenlabs,openai,openai:gpt-4o-transcribe-diarize
+```
 
 ## Setup and run
 

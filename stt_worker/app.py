@@ -52,6 +52,7 @@ class SegmentOut(BaseModel):
     start: float
     end: float
     text: str
+    speaker: str | None = None
 
 
 class TranscribeResponse(BaseModel):
@@ -61,6 +62,7 @@ class TranscribeResponse(BaseModel):
     latency_ms: int
     detected_language: str | None = None
     audio_duration_s: float | None = None
+    cost_usd: float | None = None
     segments: list[SegmentOut] = []
 
 
@@ -104,7 +106,11 @@ def transcribe(req: TranscribeRequest):
         latency_ms=latency_ms,
         detected_language=result.language,
         audio_duration_s=duration_s,
-        segments=[SegmentOut(start=s.start, end=s.end, text=s.text) for s in result.segments],
+        cost_usd=result.cost_usd,
+        segments=[
+            SegmentOut(start=s.start, end=s.end, text=s.text, speaker=s.speaker)
+            for s in result.segments
+        ],
     )
 
 
