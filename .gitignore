@@ -23,6 +23,10 @@ data/samples/
 *.flac
 *.ogg
 
+# TinyASR: built library, GPL-3.0 models and test clips (make tinyasr), never committed
+.tinyasr/
+native/tinyasr/target/
+
 # Env / secrets
 .env
 .env.local

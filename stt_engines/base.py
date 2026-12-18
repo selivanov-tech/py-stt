@@ -35,6 +35,12 @@ class STTEngine(ABC):
     def __init__(self, model: str | None = None):
         self.model = model or self.default_model
 
+    @classmethod
+    def installed(cls) -> bool | None:
+        """Engines installed outside pip (a built library, downloaded models) report here
+        whether they are; None means probe_module decides."""
+        return None
+
     @abstractmethod
     def transcribe(self, audio_path: str, language: str | None = None) -> Transcript: ...
 

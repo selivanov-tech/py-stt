@@ -8,7 +8,7 @@ Python **3.11** (pinned in `.python-version`: the ML wheels — mlx, numba, ctra
 
 ## Status
 
-**Engines, worker and eval harness are built and tested; MLX Whisper and Parakeet run on real recordings.** faster-whisper, MLX Whisper and Parakeet (MLX) are real adapters, and all three return timed segments. Three paid cloud adapters are real as well — ElevenLabs Scribe, the OpenAI transcription API, and audio-capable chat models through Nous Portal — and each reports what the provider billed. `stt_eval.compare` runs several engines on one recording side by side. The scored eval on hand-transcribed EN/RU clips is still the next step. Four engines are registered as explicit stubs (they answer `501` from the worker and show as `stub` in `--list-engines`).
+**Engines, worker and eval harness are built and tested; MLX Whisper and Parakeet run on real recordings.** faster-whisper, MLX Whisper, Parakeet (MLX) and TinyASR are real local adapters, and all four return timed segments. Three paid cloud adapters are real as well — ElevenLabs Scribe, the OpenAI transcription API, and audio-capable chat models through Nous Portal — and each reports what the provider billed. `stt_eval.compare` runs several engines on one recording side by side. The scored eval on hand-transcribed EN/RU clips is still the next step. Four engines are registered as explicit stubs (they answer `501` from the worker and show as `stub` in `--list-engines`).
 
 ## Packages
 
@@ -16,12 +16,13 @@ Python **3.11** (pinned in `.python-version`: the ML wheels — mlx, numba, ctra
 stt_engines/   model adapters — shared by the worker and the eval
 stt_worker/    FastAPI worker: POST /transcribe, GET /health
 stt_eval/      offline eval: manifest → engines → WER/CER/similarity → MLflow; compare: one recording, many engines
+native/        Rust build of the TinyASR C library (make tinyasr; the library and models are not committed)
 tests/         pytest, no models needed
 ```
 
 ### `stt_engines`
 
-One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `languages`, `probe_module`, `api_key_env`, `is_stub` and `transcribe(audio_path, language) -> Transcript(text, language, segments, cost_usd)`; a `Segment` is `start`, `end` (seconds), `text` and `speaker` (only engines that diarize fill it). Heavy imports stay inside `__init__` / `transcribe`, so a missing library never breaks the whole tool. `build_engine("mlx_whisper:large-v3")` parses `key[:model]`; `catalog()` lists every engine with its status (`available`, `not installed`, `no api key`, `stub`, `built-in`) for the worker's `/health` and `--list-engines`. An engine with `api_key_env` is paid: it reads its key from the environment and reports `no api key` until that variable is set, so a missing key shows up in the catalog instead of failing mid-run.
+One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `languages`, `probe_module`, `api_key_env`, `is_stub`, `installed()` (for engines installed outside pip, such as a built library with downloaded models) and `transcribe(audio_path, language) -> Transcript(text, language, segments, cost_usd)`; a `Segment` is `start`, `end` (seconds), `text` and `speaker` (only engines that diarize fill it). Heavy imports stay inside `__init__` / `transcribe`, so a missing library never breaks the whole tool. `build_engine("mlx_whisper:large-v3")` parses `key[:model]`; `catalog()` lists every engine with its status (`available`, `not installed`, `no api key`, `stub`, `built-in`) for the worker's `/health` and `--list-engines`. An engine with `api_key_env` is paid: it reads its key from the environment and reports `no api key` until that variable is set, so a missing key shows up in the catalog instead of failing mid-run.
 
 | key | type | status | notes |
 |---|---|---|---|
@@ -29,6 +30,7 @@ One abstract base, `STTEngine`, with `key`, `default_model`, `requirements`, `la
 | `faster_whisper` | local, CPU | ready | `FASTER_WHISPER_DEVICE` / `FASTER_WHISPER_COMPUTE` (default `cpu` / `int8`), default model `large-v3` |
 | `mlx_whisper` | local, Apple Silicon | ready | short names map to `mlx-community/*` repos; default `large-v3-turbo`; any HF repo accepted; one language per file (the hint, or detected from the first 30 s); `MLX_WHISPER_CONDITION_ON_PREVIOUS_TEXT=false` breaks repetition loops on long files |
 | `parakeet_mlx` | local, Apple Silicon | ready | `tdt-0.6b-v3` (default; 25 European languages incl. English and Russian, detects the language itself) or `tdt-0.6b-v2` (English); files longer than `PARAKEET_CHUNK_SECONDS` (120) are chunked with `PARAKEET_OVERLAP_SECONDS` (15); `<unk>` tokens are removed from the text, and the audio gets up to 7 ms of trailing zeros so parakeet-mlx's STFT never reads past its buffer (stale `inf` there once turned whole clips into `<unk>` runs) |
+| `tinyasr` | local, CPU (macOS, Linux) | ready, built separately | Telegram's TinyASR through its C API (ctypes); pack `en-ru-uk`; **exactly one language per request** (the request's `language`, else `TINYASR_LANGS`, default `en`); not part of the repo: `make tinyasr` builds and downloads it, see [TinyASR](#tinyasr) |
 | `elevenlabs` | cloud, paid | ready | Scribe: `scribe_v2` (default), `scribe_v2_medical`, `scribe_v1`; $0.22/hour, 5 GB per request; word timestamps grouped back into lines, speaker labels unless `ELEVENLABS_DIARIZE=false`; the cost is computed from the duration because the API reports no usage |
 | `openai` | cloud, paid | ready | `gpt-transcribe` (default, $0.0045/min, **returns no timestamps**), `whisper-1` (timed segments), `gpt-4o-transcribe-diarize` (segments with speakers, billed per audio token), `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`; 25 MB per request, so larger audio is re-encoded to 16 kHz mono mp3 and sliced only if that is still too big; the cost comes from the response's `usage` |
 | `nous` | cloud, paid | ready | Nous Portal has no `/audio/transcriptions` route (it answers 404), so this asks an audio-capable **chat** model instead: `mistralai/voxtral-small-24b-2507` (default), `openai/gpt-audio`, `openai/gpt-audio-mini`. Cost is exact — the gateway reports it per request. **No word timestamps and no speakers**: the audio is cut into `NOUS_CHUNK_SECONDS` (120) slices and each slice is dated by its own position, so timestamps are only that precise. `NOUS_TRANSCRIBE_PROMPT` overrides the instruction |
@@ -78,6 +80,48 @@ make compare AUDIO=~/Downloads/clip.m4a ENGINES=mlx_whisper,mlx_whisper:large-v3
   --engines mlx_whisper,elevenlabs,openai,openai:gpt-4o-transcribe-diarize
 ```
 
+## TinyASR
+
+[TinyASR](https://github.com/dkaraush/tinyasr) is Telegram's on-device recognizer: a small int4 model (the `en-ru-uk` pack is ~33 MB gzipped) that runs on the CPU. The `tinyasr` engine drives its C API through `ctypes`.
+
+**The library and its models are not in this repository and are not distributed with it.** Both are GPL-3.0-or-later; `make tinyasr` builds and downloads them on your machine into the git-ignored `.tinyasr/`:
+
+```bash
+make tinyasr          # needs cargo (rustup: rust-toolchain.toml pins Rust 1.100.1) and curl
+make tinyasr-sample   # the public LibriSpeech clip for the integration test
+make tinyasr-check    # clean rebuild, compare the bytes with the installed library
+```
+
+- The library is the crates.io release `tinyasr = "=0.1.0"` (feature `c-api`) built as a `cdylib` by [`native/tinyasr`](native/tinyasr); `Cargo.lock` pins its checksum and the build runs with `--locked`. Build paths are remapped, and on macOS the install name is fixed, so a clean rebuild in the same folder gives the same bytes. In a different folder only `LC_UUID` and the ad-hoc signature differ: Apple's linker mixes the build path into the UUID.
+- Models come from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) at one commit ([`native/tinyasr/tinyasr.lock`](native/tinyasr/tinyasr.lock)). Each download is checked by sha256, and so is each unpacked `.gz`; a mismatch installs nothing. The recognizer and the Silero VAD are passed to the library as bytes.
+- Until the library and the models are there, the engine shows as `not installed`.
+
+License: the TinyASR library and models are GPL-3.0-or-later ([upstream LICENSE](https://github.com/dkaraush/tinyasr/blob/fcb04d3b46fde69a6f73461a75567f94d613f0f9/LICENSE); `make tinyasr` saves a copy as `.tinyasr/models/LICENSE`). This repository only holds the code that builds, downloads and calls them.
+
+| variable | default | meaning |
+|---|---|---|
+| `TINYASR_LANGS` | `en` | the language when a request names none; one code of the pack (`en`, `ru`, `uk`) |
+| `TINYASR_THREADS` | `min(4, CPUs)` | threads of the library (4 is about 2× faster than 1 on Apple Silicon) |
+| `TINYASR_BEAM` | `4` | beam width; `1` is greedy |
+| `TINYASR_HOME` | `.tinyasr/` | where `make tinyasr` installs; `TINYASR_LIB`, `TINYASR_MODEL`, `TINYASR_VAD` override single files |
+
+Languages. TinyASR silently ignores a language its pack lacks and then recognizes in all of the pack's languages, and its choice between several languages is not reliable: given `en,ru`, a Russian clip came back as English gibberish, and given `ru,uk` it chose `uk`. So the engine takes exactly one language, rejects a code the pack does not have before the run, and fails if TinyASR reports another language after it. On load it transcribes two seconds of silence and expects an empty answer.
+
+Risk: the library is built with `panic = "abort"`, as upstream builds it. A bug inside it ends the whole worker process instead of raising an exception; go-stt sees the worker drop and must restart it. Other engines in the same worker go down with it.
+
+Measured on Apple Silicon (M-series, 12 cores), public clips only: 40 LibriSpeech test-clean utterances (276 s, EN) and 30 Golos crowd clips (133 s, RU); RTF is processing time / audio time, after one warm-up call.
+
+| engine | lang | RTF | WER | peak RSS |
+|---|---|---|---|---|
+| `tinyasr` (4 threads, beam 4) | en | 0.017 | 4.7 % | ~330 MB |
+| `tinyasr` (1 thread, beam 4) | en | 0.032 | 4.7 % | ~310 MB |
+| `tinyasr` (4 threads, beam 1) | en | 0.015 | 4.7 % | ~350 MB |
+| `parakeet_mlx` `tdt-0.6b-v3` | en | 0.025 | 2.5 % | ~1390 MB |
+| `tinyasr` (4 threads, beam 4) | ru | 0.017 | 19.3 % | ~200 MB |
+| `parakeet_mlx` `tdt-0.6b-v3` | ru | 0.030 | 0.9 % | ~1260 MB |
+
+The RU WER of TinyASR is inflated: it writes numbers as digits and the Golos references spell them out, and the text is only lowercased and stripped of punctuation before scoring. Load time: ~0.1 s for TinyASR, ~2 s for Parakeet.
+
 ## Setup and run
 
 ```bash
@@ -106,7 +150,7 @@ make lint        # ruff check + format check
 make typecheck   # mypy (check_untyped_defs)
 ```
 
-Tests cover the engine registry, `build_engine` and `catalog` statuses (Parakeet is real, cloud engines are stubs), Parakeet `<unk>` cleanup and the STFT tail guard (the MLX check runs only where MLX is installed), the worker (health with catalog, mock transcribe with segments and duration, stub → 501, SSRF guard), `compare` in process (transcript files, agreement table, a failing engine), manifest parsing, metrics and normalisation. CI ([`ci.yml`](.github/workflows/ci.yml)) runs ruff, mypy and pytest with `uv sync --frozen` on every push and pull request.
+Tests cover the engine registry, `build_engine` and `catalog` statuses (Parakeet is real, cloud engines are stubs), TinyASR with a fake library (pieces → segments, language checks before and after the run, the silence self-check, `not installed`) and against the real library on a LibriSpeech clip when `make tinyasr` and `make tinyasr-sample` have run (skipped otherwise, as in CI), Parakeet `<unk>` cleanup and the STFT tail guard (the MLX check runs only where MLX is installed), the worker (health with catalog, mock transcribe with segments and duration, stub → 501, SSRF guard), `compare` in process (transcript files, agreement table, a failing engine), manifest parsing, metrics and normalisation. CI ([`ci.yml`](.github/workflows/ci.yml)) runs ruff, mypy and pytest with `uv sync --frozen` on every push and pull request.
 
 ## Roadmap
 

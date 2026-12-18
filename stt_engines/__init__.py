@@ -19,12 +19,14 @@ from .stubs import (
     DeepgramEngine,
     WhisperCppEngine,
 )
+from .tinyasr_engine import TinyASREngine
 
 _ALL = [
     MockEngine,
     FasterWhisperEngine,
     MLXWhisperEngine,
     ParakeetMLXEngine,
+    TinyASREngine,
     WhisperCppEngine,
     AppleSpeechEngine,
     DeepgramEngine,
@@ -63,6 +65,9 @@ def engine_status(cls: type[STTEngine]) -> str:
         return "stub"
     if cls.api_key_env:
         return "available" if os.environ.get(cls.api_key_env, "").strip() else "no api key"
+    installed = cls.installed()
+    if installed is not None:
+        return "available" if installed else "not installed"
     if cls.probe_module is None:
         return "built-in"
     return "available" if importlib.util.find_spec(cls.probe_module) else "not installed"
