@@ -167,3 +167,7 @@ Part of **stt-service**, split into two repos cloned side by side:
 |---|---|
 | [go-stt](https://github.com/selivanov-tech/go-stt) | Go service: HTTP API, queue, workers, job store, supervision |
 | **py-stt** (this) | Python: STT engines, FastAPI model worker, eval harness |
+
+## License
+
+MIT, see [LICENSE](LICENSE). TinyASR, an optional engine, is GPL-3.0-or-later (library and models). It is not distributed with this repository: `make tinyasr` builds and downloads it separately.
