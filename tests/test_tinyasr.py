@@ -1,0 +1,189 @@
+import json
+import shutil
+import struct
+
+import pytest
+
+from stt_engines import build_engine, engine_status
+from stt_engines import tinyasr_engine as tinyasr
+from stt_engines.tinyasr_engine import TinyASREngine
+
+
+class FakeLib:
+    """Stands in for libtinyasr: answers file_new / file_next like the C API does."""
+
+    def __init__(self, pieces=(), reported_lang=None, silence_text=False, load_error=None):
+        self.pieces = list(pieces)
+        self.reported_lang = reported_lang
+        self.silence_text = silence_text
+        self.load_error = load_error
+        self.langs = ["en", "ru", "uk"]
+        self.files: list[tuple[int, bytes, int]] = []  # (samples, langs, beam) per file_new
+        self.threads = None
+        self._queue: list[bytes] = []
+        self._lang = b""
+
+    def tinyasr_load(self, asr, asr_len, vad, vad_len, err, err_len):
+        if self.load_error:
+            err.value = self.load_error
+            return None
+        self.loaded = (asr, vad)
+        return 1
+
+    def tinyasr_set_threads(self, models, n):
+        self.threads = n
+
+    def tinyasr_lang_count(self, models):
+        return len(self.langs)
+
+    def tinyasr_lang(self, models, i):
+        return self.langs[i].encode()
+
+    def tinyasr_file_new(self, models, samples, n, langs, beam):
+        self.files.append((n, langs, beam))
+        silent = not any(samples[i] for i in range(n))
+        pieces = [[{"text": "uh", "start": 0.1, "end": 0.2}]] if self.silence_text else []
+        self._queue = [json.dumps(p).encode() for p in (pieces if silent else self.pieces)]
+        self._lang = (self.reported_lang or langs.decode()).encode()
+        return 2
+
+    def tinyasr_file_next(self, handle):
+        return self._queue.pop(0) if self._queue else None
+
+    def tinyasr_file_lang(self, handle):
+        return self._lang
+
+    def tinyasr_file_free(self, handle):
+        pass
+
+    def tinyasr_free(self, models):
+        pass
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A .tinyasr/ with placeholder files, so the engine counts as installed."""
+    for name in ("lib/libtinyasr.dylib", "lib/libtinyasr.so", "models/en-ru-uk.tzf"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "models/silero_vad.onnx").write_bytes(b"vad")
+    monkeypatch.setenv("TINYASR_HOME", str(tmp_path))
+    for name in ("TINYASR_LIB", "TINYASR_MODEL", "TINYASR_VAD", "TINYASR_LANGS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tinyasr, "_decode", lambda path: struct.pack("<4f", 0.1, -0.2, 0.3, 0.0))
+    return tmp_path
+
+
+def _engine(monkeypatch, lib):
+    monkeypatch.setattr(tinyasr, "_open_library", lambda path: lib)
+    return build_engine("tinyasr")
+
+
+def test_pieces_become_timed_segments(home, monkeypatch):
+    def word(text, start, end):
+        return {"text": text, "start": start, "end": end}
+
+    lib = FakeLib(
+        pieces=[
+            [word("Hello,", 0.521, 0.9), word("world.", 0.9, 1.304)],
+            [],
+            [word("\n", 1.4, 1.4)],
+            [word("Second", 2.0, 2.5), word("line.", 2.5, 2.9)],
+        ]
+    )
+    out = _engine(monkeypatch, lib).transcribe("clip.wav", "en")
+
+    assert out.text == "Hello, world. Second line."
+    assert out.language == "en"
+    assert [(s.start, s.end, s.text) for s in out.segments] == [
+        (0.52, 1.3, "Hello, world."),
+        (2.0, 2.9, "Second line."),
+    ]
+    assert lib.loaded == (b"x", b"vad")  # the model and the VAD go in as bytes
+
+
+def test_language_comes_from_the_request_then_env(home, monkeypatch):
+    monkeypatch.setenv("TINYASR_LANGS", "uk")
+    monkeypatch.setenv("TINYASR_BEAM", "1")
+    monkeypatch.setenv("TINYASR_THREADS", "3")
+    lib = FakeLib(pieces=[[{"text": "так", "start": 0.0, "end": 0.3}]])
+    engine = _engine(monkeypatch, lib)
+
+    assert engine.transcribe("clip.wav", "RU").language == "ru"
+    assert engine.transcribe("clip.wav").language == "uk"
+    assert [(langs, beam) for _, langs, beam in lib.files[1:]] == [(b"ru", 1), (b"uk", 1)]
+    assert lib.threads == 3
+
+
+def test_default_language_is_english(home, monkeypatch):
+    lib = FakeLib(pieces=[[{"text": "hi", "start": 0.0, "end": 0.3}]])
+    assert _engine(monkeypatch, lib).transcribe("clip.wav").language == "en"
+    assert lib.files[-1][1:] == (b"en", 4)
+
+
+@pytest.mark.parametrize("language", ["kk", "auto", "en,ru"])
+def test_language_is_checked_before_the_run(home, monkeypatch, language):
+    lib = FakeLib(pieces=[[{"text": "hi", "start": 0.0, "end": 0.3}]])
+    engine = _engine(monkeypatch, lib)
+    runs = len(lib.files)
+
+    with pytest.raises(ValueError):
+        engine.transcribe("clip.wav", language)
+    assert len(lib.files) == runs  # TinyASR never saw the request
+
+
+def test_language_tinyasr_reports_is_checked_after_the_run(home, monkeypatch):
+    lib = FakeLib(pieces=[[{"text": "так", "start": 0.0, "end": 0.3}]])
+    engine = _engine(monkeypatch, lib)
+    lib.reported_lang = "uk"
+
+    with pytest.raises(RuntimeError, match="'uk', not 'ru'"):
+        engine.transcribe("clip.wav", "ru")
+
+
+def test_self_check_rejects_text_from_silence(home, monkeypatch):
+    with pytest.raises(RuntimeError, match="self-check"):
+        _engine(monkeypatch, FakeLib(silence_text=True))
+
+
+def test_load_failure_reports_the_reason(home, monkeypatch):
+    with pytest.raises(RuntimeError, match="bad magic"):
+        _engine(monkeypatch, FakeLib(load_error=b"bad magic"))
+
+
+def test_not_installed_without_the_built_library(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINYASR_HOME", str(tmp_path))
+    for name in ("TINYASR_LIB", "TINYASR_MODEL", "TINYASR_VAD"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert engine_status(TinyASREngine) == "not installed"
+    with pytest.raises(RuntimeError, match="make tinyasr"):
+        build_engine("tinyasr")
+
+
+def test_installed_when_library_and_models_are_there(home):
+    assert engine_status(TinyASREngine) == "available"
+
+
+# --- real library: needs `make tinyasr` and `make tinyasr-sample`, skipped otherwise ---
+
+_SAMPLE = tinyasr._REPO_ROOT / ".tinyasr" / "samples" / "librispeech-en.flac"
+
+
+@pytest.mark.skipif(
+    not (TinyASREngine.installed() and _SAMPLE.is_file() and shutil.which("ffmpeg")),
+    reason="needs make tinyasr, make tinyasr-sample and ffmpeg",
+)
+def test_real_library_on_a_librispeech_clip():
+    # LibriSpeech test-clean 1089-134686-0000, 10.4 s
+    engine = build_engine("tinyasr")
+    out = engine.transcribe(str(_SAMPLE), "en")
+
+    assert out.language == "en"
+    words = out.text.lower()
+    for phrase in ("he hoped there would be stew for dinner", "carrots", "mutton"):
+        assert phrase in words
+    assert out.segments
+    assert 0 <= out.segments[0].start < out.segments[-1].end <= 10.5
+    with pytest.raises(ValueError):
+        engine.transcribe(str(_SAMPLE), "de")

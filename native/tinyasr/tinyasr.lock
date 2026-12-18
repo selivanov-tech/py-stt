@@ -1,0 +1,18 @@
+# Pinned inputs of the TinyASR engine, checked by native/tinyasr/install.sh (`make tinyasr`).
+# Nothing listed here is committed: everything is downloaded or built into the git-ignored .tinyasr/.
+#
+# Models: Hugging Face TelegramMessenger/TinyASR at one commit. GPL-3.0-or-later (the LICENSE below).
+# Only the en-ru-uk pack and Silero VAD are needed; the language-ID model (tinylid) is not used.
+hf_repo  TelegramMessenger/TinyASR
+hf_rev   444b8ff30da9237f4b0e9532bf483d158dde40cb
+
+# model  sha256-of-download  file-in-repo  destination-under-.tinyasr  [sha256-of-unpacked-file, for .gz]
+model  5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53  models/en-ru-uk.tzf.gz     models/en-ru-uk.tzf     78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69
+model  4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13  models/silero_vad.onnx.gz  models/silero_vad.onnx  f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31
+model  3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  LICENSE                    models/LICENSE
+
+# Public test clip for the integration test (`make tinyasr-sample`): one LibriSpeech utterance
+# (CC BY 4.0), as mirrored in the Hugging Face dataset Narsil/asr_dummy, pinned to a commit.
+# sample  sha256  url  destination-under-.tinyasr
+sample  30885601173f96b0d8ddd020dc959b055c6c1582b85a33e3fcab8c4b08ed94c2  https://huggingface.co/datasets/Narsil/asr_dummy/resolve/8d141c84e3f84c54cd7bbaa851d24edd0f559734/1.flac  samples/librispeech-en.flac
+

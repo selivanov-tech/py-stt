@@ -1,0 +1,25 @@
+# Builds the C API of the tinyasr crate (GPL-3.0-or-later) as a shared library that
+# stt_engines.tinyasr_engine loads through ctypes. `make tinyasr` runs it; the
+# library is installed into the git-ignored .tinyasr/ and never committed.
+[package]
+name = "tinyasr_c"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Exactly the crates.io release that matches upstream dkaraush/tinyasr at
+# fcb04d3b46fde69a6f73461a75567f94d613f0f9; Cargo.lock pins its checksum.
+tinyasr = { version = "=0.1.0", features = ["c-api"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# The library is built with panic = "abort" upstream as well: a panic inside it
+# ends the whole process (see README, TinyASR).
+panic = "abort"

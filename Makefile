@@ -1,4 +1,5 @@
-.PHONY: help sync sync-mlx sync-local sync-eval worker test lint typecheck format eval compare lock clean
+.PHONY: help sync sync-mlx sync-local sync-eval worker test lint typecheck format eval compare lock clean \
+	tinyasr tinyasr-sample tinyasr-check
 
 WORKER_PORT ?= 8090
 STT_URL     ?= http://127.0.0.1:8080
@@ -17,6 +18,9 @@ help:
 	@echo "make format     - ruff format + autofix (writes)"
 	@echo "make eval ARGS='--list-engines'"
 	@echo "make compare AUDIO=<file> [ENGINES=a,b] [STT_LANG=ru] - engines side by side via go-stt"
+	@echo "make tinyasr     - build libtinyasr (Rust) and fetch its GPL-3.0 models into .tinyasr/"
+	@echo "make tinyasr-sample - fetch the public LibriSpeech clip for the integration test"
+	@echo "make tinyasr-check  - rebuild libtinyasr from scratch and compare the bytes"
 	@echo ""
 	@echo "uv sync keeps only the extras you name: 'make sync-mlx' removes Parakeet."
 
@@ -56,6 +60,15 @@ compare:
 	@test -n "$(AUDIO)" || { echo "usage: make compare AUDIO=<file> [ENGINES=a,b] [STT_LANG=ru]"; exit 2; }
 	.venv/bin/python -m stt_eval.compare "$(AUDIO)" --engines "$(ENGINES)" --via $(STT_URL) \
 		$(if $(STT_LANG),--language $(STT_LANG))
+
+tinyasr:
+	native/tinyasr/install.sh all
+
+tinyasr-sample:
+	native/tinyasr/install.sh sample
+
+tinyasr-check:
+	native/tinyasr/install.sh check
 
 lock:
 	uv lock
