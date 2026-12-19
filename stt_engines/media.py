@@ -62,20 +62,25 @@ def upload_parts(path: str, max_bytes: int) -> Iterator[list[UploadPart]]:
 
 @contextlib.contextmanager
 def time_slices(path: str, chunk_s: float) -> Iterator[list[UploadPart]]:
-    """Cut the audio into fixed-length pieces, deleting temporaries after.
+    """Cut the audio into fixed-length mp3 pieces, deleting temporaries after.
 
     Unlike upload_parts this always cuts, because the caller needs the time
     boundaries themselves — a model that returns no timestamps only gets them
-    from the slice it was given."""
+    from the slice it was given. Every piece is mp3, so the caller can label it
+    as such: a clip shorter than one slice is passed through only if it already
+    is an mp3, anything else (m4a, wav, ogg) is re-encoded first."""
     duration = audio_duration_s(path)
     if not duration:
         raise RuntimeError(f"cannot slice {path}: ffprobe gave no duration")
-    if duration <= chunk_s:
+    if duration <= chunk_s and Path(path).suffix.lower() == ".mp3":
         yield [UploadPart(path, 0.0)]
         return
 
     with tempfile.TemporaryDirectory(prefix="stt-slice-") as tmp:
         encoded = _encode_for_upload(path, Path(tmp) / "audio.mp3")
+        if duration <= chunk_s:
+            yield [UploadPart(encoded, 0.0)]
+            return
         parts = []
         for index in range(math.ceil(duration / chunk_s)):
             start = index * chunk_s
