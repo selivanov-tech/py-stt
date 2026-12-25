@@ -1,13 +1,109 @@
 import base64
+import io
 import os
+import shutil
+import wave
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from stt_engines.media import measured_audio_s
+from stt_worker import app as worker
 from stt_worker.app import _check_public_url, app
 
 client = TestClient(app)
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+
+
+def _wav(seconds: float) -> bytes:
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(bytes(2 * int(8000 * seconds)))
+    return out.getvalue()
+
+
+def _post_inline(audio: bytes):
+    body = {"engine": "mock", "audio_base64": base64.b64encode(audio).decode()}
+    return client.post("/transcribe", json=body)
+
+
+@pytest.fixture
+def runs(monkeypatch):
+    """Paths the mock engine was asked to transcribe."""
+    seen: list[str] = []
+    real = worker.ENGINES["mock"].transcribe
+
+    def transcribe(self, audio_path, language=None):
+        seen.append(audio_path)
+        return real(self, audio_path, language)
+
+    monkeypatch.setattr(worker.ENGINES["mock"], "transcribe", transcribe)
+    return seen
+
+
+@pytest.fixture
+def temp_files(monkeypatch):
+    """Paths of the temporary files the worker wrote."""
+    paths: list[str] = []
+    real = worker._write_inline_audio
+    monkeypatch.setattr(
+        worker, "_write_inline_audio", lambda encoded: paths.append(real(encoded)) or paths[-1]
+    )
+    return paths
+
+
+@needs_ffmpeg
+def test_audio_over_the_cap_is_refused_before_the_engine(monkeypatch, runs, temp_files):
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "2")
+    r = _post_inline(_wav(2.5))
+    assert (r.status_code, r.json()["detail"]) == (413, "audio is longer than 2 seconds")
+    assert runs == []
+    assert len(temp_files) == 1 and not os.path.exists(temp_files[0])
+
+    assert _post_inline(_wav(2)).status_code == 200  # exactly at the cap
+    assert len(runs) == 1
+
+
+@needs_ffmpeg
+def test_audio_that_cannot_be_measured_is_refused_only_with_a_cap(monkeypatch, runs, temp_files):
+    assert _post_inline(b"not audio").status_code == 200
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "2")
+    assert _post_inline(b"not audio").status_code == 400
+    assert len(runs) == 1
+    assert not any(map(os.path.exists, temp_files))
+
+
+@needs_ffmpeg
+def test_measuring_ignores_the_header_and_stops_after_the_limit(tmp_path):
+    clip = tmp_path / "streamed.wav"
+    data = bytearray(_wav(30))
+    data[40:44] = b"\xff\xff\xff\xff"  # the size a streamed recording declares
+    clip.write_bytes(data)
+    assert measured_audio_s(str(clip), 60) == pytest.approx(30, abs=0.01)
+    assert measured_audio_s(str(clip), 5) == pytest.approx(6, abs=0.01)
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf", "ten"])
+def test_a_wrong_cap_stops_the_start(monkeypatch, value):
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", value)
+    with pytest.raises(ValueError, match="STT_MAX_AUDIO_SECONDS"), TestClient(app):
+        pass
+
+
+def test_version_names_the_build(monkeypatch):
+    for name in ("APP_VERSION", "BUILD_TIME"):
+        monkeypatch.delenv(name, raising=False)
+    assert client.get("/version").json() == {"commit": "unknown", "build_time": "unknown"}
+    monkeypatch.setenv("APP_VERSION", "abc123")
+    monkeypatch.setenv("BUILD_TIME", "2026-01-02T03:04:05Z")
+    assert client.get("/version").json() == {
+        "commit": "abc123",
+        "build_time": "2026-01-02T03:04:05Z",
+    }
 
 
 def test_health():

@@ -14,6 +14,8 @@ from pathlib import Path
 # call recording to it loses nothing the model would have used.
 _UPLOAD_SAMPLE_RATE = 16000
 _UPLOAD_BITRATE = "32k"
+# one byte per sample at this rate: an hour of audio is measured in 29 MB
+_MEASURE_RATE = 8000
 
 
 def audio_duration_s(path: str) -> float | None:
@@ -31,6 +33,24 @@ def audio_duration_s(path: str) -> float | None:
         return round(float(out.stdout.strip()), 2)
     except (subprocess.SubprocessError, ValueError):
         return None
+
+
+def measured_audio_s(path: str, stop_after_s: float) -> float:
+    """Seconds of audio in the file, counted by decoding it, not read from its header:
+    a header can be missing (streamed recordings) or wrong. Decoding stops one second
+    past stop_after_s, so a very long file costs no more than one at the limit.
+
+    Raises subprocess.SubprocessError when ffmpeg cannot decode the file."""
+    pcm = subprocess.run(
+        [
+            _ffmpeg(), "-v", "error", "-nostdin", "-i", path, "-t", str(stop_after_s + 1),
+            "-vn", "-ac", "1", "-ar", str(_MEASURE_RATE), "-f", "u8", "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=600,
+    ).stdout  # fmt: skip
+    return len(pcm) / _MEASURE_RATE
 
 
 @dataclass
@@ -101,7 +121,7 @@ def time_slices(path: str, chunk_s: float) -> Iterator[list[UploadPart]]:
 def _ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe is None:
-        raise RuntimeError("ffmpeg is required to fit audio into the provider's size limit")
+        raise RuntimeError("ffmpeg is required to measure or re-encode audio")
     return exe
 
 

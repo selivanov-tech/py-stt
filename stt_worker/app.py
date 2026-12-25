@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import binascii
 import ipaddress
+import math
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -16,14 +18,15 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from stt_engines import ENGINES, build_engine, catalog
-from stt_engines.media import audio_duration_s
+from stt_engines.media import audio_duration_s, measured_audio_s
 from stt_engines.pool import EnginePool
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Load the engines of STT_PRELOAD. A failure stops the start: a worker that cannot
-    load its model should not look healthy until the first request."""
+    """Check the settings and load the engines of STT_PRELOAD. A failure stops the start:
+    a worker that cannot load its model should not look healthy until the first request."""
+    _max_audio_s()  # a typo in the cap must not wait for the first request
     for spec in os.getenv("STT_PRELOAD", "").split(","):
         key, _sep, model = spec.strip().partition(":")
         if key:
@@ -67,6 +70,20 @@ def _pool(spec: str) -> EnginePool:
             engines = [build_engine(spec) for _ in range(size)]
             pool = _cache[spec] = EnginePool(engines, guard=None if pooled else _model_lock)
         return pool
+
+
+def _max_audio_s() -> float | None:
+    """STT_MAX_AUDIO_SECONDS; None means no cap."""
+    raw = os.getenv("STT_MAX_AUDIO_SECONDS", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError(f"STT_MAX_AUDIO_SECONDS must be a positive number, got {raw!r}")
+    return value
 
 
 class TranscribeRequest(BaseModel):
@@ -113,6 +130,14 @@ async def health():
     }
 
 
+@app.get("/version")
+async def version():
+    return {
+        "commit": os.getenv("APP_VERSION") or "unknown",
+        "build_time": os.getenv("BUILD_TIME") or "unknown",
+    }
+
+
 @app.post("/transcribe", response_model=TranscribeResponse)
 def transcribe(req: TranscribeRequest):
     spec = _spec(req.engine, req.model)
@@ -122,12 +147,15 @@ def transcribe(req: TranscribeRequest):
         raise HTTPException(status_code=400, detail=f"engine '{spec}' load failed: {exc}") from exc
 
     audio, is_temp = _resolve_audio(req)
-    duration_s = audio_duration_s(audio)
     try:
+        _check_length(audio)
+        duration_s = audio_duration_s(audio)
         with pool.lease() as engine:
             started = time.perf_counter()
             result = engine.transcribe(audio, req.language)
             latency_ms = int((time.perf_counter() - started) * 1000)
+    except HTTPException:
+        raise
     except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     except Exception as exc:
@@ -149,6 +177,19 @@ def transcribe(req: TranscribeRequest):
             for s in result.segments
         ],
     )
+
+
+def _check_length(audio: str) -> None:
+    """Refuse audio over STT_MAX_AUDIO_SECONDS before it takes an engine."""
+    limit_s = _max_audio_s()
+    if limit_s is None:
+        return
+    try:
+        length_s = measured_audio_s(audio, limit_s)
+    except subprocess.SubprocessError as exc:  # no ffmpeg text: it can quote file metadata
+        raise HTTPException(status_code=400, detail="cannot measure the audio length") from exc
+    if length_s > limit_s:
+        raise HTTPException(status_code=413, detail=f"audio is longer than {limit_s:g} seconds")
 
 
 def _resolve_audio(req: TranscribeRequest) -> tuple[str, bool]:
