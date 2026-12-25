@@ -28,6 +28,7 @@ from .base import Segment, STTEngine, Transcript
 
 _SAMPLE_RATE = 16000
 _ERR_LEN = 512
+_MAX_INSTANCES = 4
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -53,10 +54,20 @@ class TinyASREngine(STTEngine):
     default_model = "en-ru-uk"
     languages = "en-ru-uk pack: en, ru, uk (exactly one per request)"
     requirements = "make tinyasr  (Rust; downloads GPL-3.0 models into .tinyasr/)"
+    # each instance has its own model handle and threads; ctypes releases the GIL during a
+    # call, and the library shares nothing but a mutex-guarded pool of scratch buffers
+    pooled = True
 
     @classmethod
     def installed(cls) -> bool:
         return all(p.is_file() for p in (_lib_path(), _model_path(cls.default_model), _vad_path()))
+
+    @classmethod
+    def pool_size(cls) -> int:
+        raw = os.getenv("TINYASR_INSTANCES", "").strip() or "1"
+        if not raw.isdecimal() or not 1 <= int(raw) <= _MAX_INSTANCES:
+            raise ValueError(f"TINYASR_INSTANCES must be 1 to {_MAX_INSTANCES}, got {raw!r}")
+        return int(raw)
 
     def __init__(self, model: str | None = None):
         super().__init__(model)
@@ -73,7 +84,9 @@ class TinyASREngine(STTEngine):
         if not self._models:
             reason = err.value.decode(errors="replace")
             raise RuntimeError(f"tinyasr could not load {model_path.name}: {reason}")
-        self._lib.tinyasr_set_threads(self._models, _env_int("TINYASR_THREADS", _default_threads()))
+        self._lib.tinyasr_set_threads(
+            self._models, _env_int("TINYASR_THREADS", _default_threads(self.pool_size()))
+        )
         self._beam = _env_int("TINYASR_BEAM", 4)
         self.model_languages = [
             (self._lib.tinyasr_lang(self._models, i) or b"").decode()
@@ -164,9 +177,10 @@ def _decode(path: str) -> bytes:
     ).stdout  # fmt: skip
 
 
-def _default_threads() -> int:
-    # the library's own measurements: about 2x on files with 4 threads on Apple Silicon
-    return min(4, os.cpu_count() or 1)
+def _default_threads(instances: int) -> int:
+    # the library's own measurements: about 2x on files with 4 threads on Apple Silicon.
+    # Instances share those threads, so more of them do not take more of the machine.
+    return max(1, min(4, os.cpu_count() or 1) // instances)
 
 
 def _env_int(name: str, default: int) -> int:

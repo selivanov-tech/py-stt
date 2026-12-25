@@ -31,6 +31,9 @@ class STTEngine(ABC):
     probe_module: str | None = None  # import name used to check availability
     api_key_env: str | None = None  # env var a paid engine needs before it can run
     is_stub: bool = False
+    # True: the worker runs pool_size() instances side by side, one request on each.
+    # False: every request takes the worker's one global lock.
+    pooled: bool = False
 
     def __init__(self, model: str | None = None):
         self.model = model or self.default_model
@@ -40,6 +43,12 @@ class STTEngine(ABC):
         """Engines installed outside pip (a built library, downloaded models) report here
         whether they are; None means probe_module decides."""
         return None
+
+    @classmethod
+    def pool_size(cls) -> int:
+        """Instances the worker loads, each with its own model; only pooled engines
+        may answer more than 1."""
+        return 1
 
     @abstractmethod
     def transcribe(self, audio_path: str, language: str | None = None) -> Transcript: ...
