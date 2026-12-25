@@ -28,9 +28,8 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     a worker that cannot load its model should not look healthy until the first request."""
     _max_audio_s()  # a typo in the cap must not wait for the first request
     for spec in os.getenv("STT_PRELOAD", "").split(","):
-        key, _sep, model = spec.strip().partition(":")
-        if key:
-            _pool(_spec(key, model))
+        if spec.strip():
+            _pool(_spec(spec.strip()))
     yield
 
 
@@ -48,9 +47,14 @@ _model_lock = threading.Lock()
 _pool_load_lock = threading.Lock()
 
 
-def _spec(key: str, model: str | None) -> str:
-    """The cache key. The default model has one spec whether it is named or not, so it
-    is never loaded twice (for a pooled engine that would double the instances)."""
+def _spec(engine: str, model: str | None = None) -> str:
+    """The cache key: one per model, however the request names it. The model can also come
+    inside the engine string ("tinyasr:en-ru-uk", as go-stt sends it), and the default model
+    needs no name. A second key would load a second pool and double the instances."""
+    key, _sep, inline = engine.partition(":")
+    if inline and model and inline != model:
+        raise ValueError(f"two different models in one request: {inline!r} and {model!r}")
+    model = inline or model
     cls = ENGINES.get(key)
     if not model or (cls and model == cls.default_model):
         return key
@@ -140,7 +144,10 @@ async def version():
 
 @app.post("/transcribe", response_model=TranscribeResponse)
 def transcribe(req: TranscribeRequest):
-    spec = _spec(req.engine, req.model)
+    try:
+        spec = _spec(req.engine, req.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         pool = _pool(spec)
     except Exception as exc:  # missing dep, unknown key, model load failure

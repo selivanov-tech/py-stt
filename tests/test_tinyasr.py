@@ -4,10 +4,12 @@ import struct
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.testclient import TestClient
 
 from stt_engines import build_engine, engine_status
 from stt_engines import tinyasr_engine as tinyasr
 from stt_engines.tinyasr_engine import TinyASREngine
+from stt_worker import app as worker
 
 
 class FakeLib:
@@ -142,6 +144,22 @@ def test_instances_outside_1_to_4_are_an_error(monkeypatch, value):
     monkeypatch.setenv("TINYASR_INSTANCES", value)
     with pytest.raises(ValueError, match="TINYASR_INSTANCES"):
         TinyASREngine.pool_size()
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["./en-ru-uk", "../models/en-ru-uk", "x/../en-ru-uk", "..\\en-ru-uk", "EN-RU-UK", "a\n"],
+)
+def test_a_model_name_is_never_a_path(home, monkeypatch, model):
+    # each of these could open the file of the default model under another cache key
+    monkeypatch.setattr(tinyasr, "_open_library", lambda path: FakeLib())
+    monkeypatch.setattr(worker, "_cache", {})
+    client = TestClient(worker.app)
+    for body in ({"engine": "tinyasr", "model": model}, {"engine": f"tinyasr:{model}"}):
+        r = client.post("/transcribe", json={**body, "audio_path": "x.wav"})
+        assert r.status_code == 400
+        assert "is not a TinyASR model name" in r.json()["detail"]
+    assert client.get("/health").json()["loaded"] == []
 
 
 def test_default_language_is_english(home, monkeypatch):

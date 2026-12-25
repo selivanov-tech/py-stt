@@ -126,6 +126,31 @@ def test_the_default_model_by_name_uses_the_same_pool(client):
     assert client.get("/health").json()["loaded"] == ["gate"]
 
 
+def test_every_spelling_of_a_model_shares_the_same_instances(client):
+    spellings = [("gate", None), ("gate", "std"), ("gate:std", None), ("gate:std", "std")]
+    with ThreadPoolExecutor(8) as pool:
+        futures = [pool.submit(_post, client, e, model=m) for e, m in spellings * 2]
+        assert _entered(GateEngine, 2)
+        assert not GateEngine.entered.acquire(timeout=QUIET_S)
+        assert client.get("/health").json()["pools"]["gate"] == {"instances": 2, "busy": 2}
+        GateEngine.gate.set()
+        assert {f.result().status_code for f in futures} == {200}
+    assert len(GateEngine.built) == 2
+    assert client.get("/health").json()["loaded"] == ["gate"]
+
+
+def test_a_model_inside_the_engine_string_is_the_model(client):
+    GateEngine.gate.set()
+    assert _post(client, "gate:other").json()["model"] == "other"
+    assert _post(client, "gate", model="other").status_code == 200
+    assert client.get("/health").json()["loaded"] == ["gate:other"]
+
+
+def test_two_different_models_in_one_request_are_refused(client):
+    assert _post(client, "gate:one", model="two").status_code == 400
+    assert GateEngine.built == []
+
+
 def test_health_shows_a_pool_that_is_not_loaded_yet(client):
     assert _busy(client) == {"instances": 0, "busy": 0}
 

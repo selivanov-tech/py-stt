@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,9 @@ from .media import PCM_SAMPLE_RATE, pcm_command
 
 _ERR_LEN = 512
 _MAX_INSTANCES = 4
+# A name, never a path. Lower case only: on a case-insensitive disk EN-RU-UK is the same
+# file under another name, and the worker keeps one pool per name.
+_MODEL_NAME = re.compile(r"[a-z0-9_-]+")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -70,6 +74,8 @@ class TinyASREngine(STTEngine):
 
     def __init__(self, model: str | None = None):
         super().__init__(model)
+        if not _MODEL_NAME.fullmatch(self.model):
+            raise ValueError(f"{self.model!r} is not a TinyASR model name, e.g. en-ru-uk")
         paths = (_lib_path(), _model_path(self.model), _vad_path())
         for path in paths:
             if not path.is_file():
