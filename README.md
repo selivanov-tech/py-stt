@@ -14,8 +14,8 @@ Python **3.11** (pinned in `.python-version`: the ML wheels — mlx, numba, ctra
 
 ```
 stt_engines/   model adapters — shared by the worker and the eval
-stt_worker/    FastAPI worker: POST /transcribe, GET /health
-stt_eval/      offline eval: manifest → engines → WER/CER/similarity → MLflow; compare: one recording, many engines
+stt_worker/    FastAPI worker: POST /transcribe, GET /health, GET /version
+stt_eval/      offline eval: manifest → engines → WER/CER/similarity → MLflow; compare: one recording, many engines; loadtest: go-stt under load
 native/        Rust build of the TinyASR C library (make tinyasr; the library and models are not committed)
 tests/         pytest, no models needed
 ```
@@ -42,9 +42,13 @@ The same engine code serves the worker and the eval, so the model that wins the 
 
 ### `stt_worker`
 
-- `GET /health` → registered engines, which ones are loaded, and `catalog` with each engine's status.
+- `GET /health` → registered engines, which ones are loaded, `catalog` with each engine's status, and `pools`: for each pooled engine, its loaded `instances` (0 until it loads) and how many are `busy`.
+- `GET /version` → `{commit, build_time}` from `APP_VERSION` and `BUILD_TIME`, which the image bakes in (`unknown` otherwise).
 - `POST /transcribe` with `{engine, model?, language?, audio_path | audio_url}` → `{text, engine, model, latency_ms, detected_language, audio_duration_s, cost_usd, segments}`. `audio_duration_s` comes from `ffprobe` (`null` without it); `latency_ms` counts inference only, not the wait for the lock; `cost_usd` is `null` for local engines.
-- Engines are **cached by spec**: a model loads once and is reused. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
+- Engines are **cached by spec**: a model loads once and is reused; naming the default model is the same as naming none. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
+- **TinyASR is the exception**: it has a pool of `TINYASR_INSTANCES` instances (1–4, default 1), each with its own loaded model. A request takes a free instance, the others wait; the global lock is not involved. All instances load together.
+- `STT_PRELOAD` (comma list, e.g. `tinyasr`) loads engines at start instead of at first use; an engine that fails to load stops the start.
+- `STT_MAX_AUDIO_SECONDS` (default: no cap) refuses longer audio with `413` before any transcription. The length is measured by decoding, up to one second past the cap, because a header can be missing or wrong; audio that cannot be decoded gets `400`.
 - `audio_url` (http/https) is downloaded to a temp file and deleted after the call. An **SSRF guard** resolves the host first and rejects loopback, private, link-local, reserved and multicast addresses (cloud metadata included).
 - Error mapping: engine load failure → `400`, stub engine → `501`, transcription failure → `500`.
 - `audio_base64` (inline audio, up to 32 MiB decoded, the same cap as go-stt's request) is written to a temp file and deleted after the call; ffmpeg detects the format from the content. Invalid base64 → `400`, too large → `413`. This is how a live voice bot (Pipecat) sends each phrase.
@@ -80,6 +84,17 @@ make compare AUDIO=~/Downloads/clip.m4a ENGINES=mlx_whisper,mlx_whisper:large-v3
   --engines mlx_whisper,elevenlabs,openai,openai:gpt-4o-transcribe-diarize
 ```
 
+### `stt_eval.loadtest`
+
+```bash
+make load-test FILES="a.ogg b.ogg" LEVELS=1,2,4,8 STT_LANG=ru STT_URL=http://127.0.0.1:8080
+.venv/bin/python -m stt_eval.loadtest a.ogg b.ogg --levels 1,2 --repeat 3 --engine python:tinyasr
+```
+
+- Sends the files to go-stt's `/v1/transcribe` as `audio_base64`, keeping 1, 2, 4 and 8 requests in flight, after one warm-up request that is not counted. A list shorter than the level is repeated.
+- Per level: median and worst latency, audio seconds processed per wall second, and counts of `ok`, `refused` (429 and 503: the service is full) and `failed` (everything else, with the statuses listed).
+- Writes `results.json` and `summary.md` to `runs/loadtest/<time>/` (git-ignored). Numbers only: no transcripts, file names, error texts or service address.
+
 ## TinyASR
 
 [TinyASR](https://github.com/dkaraush/tinyasr) is Telegram's on-device recognizer: a small int4 model (the `en-ru-uk` pack is ~33 MB gzipped) that runs on the CPU. The `tinyasr` engine drives its C API through `ctypes`.
@@ -101,13 +116,14 @@ License: the TinyASR library and models are GPL-3.0-or-later ([upstream LICENSE]
 | variable | default | meaning |
 |---|---|---|
 | `TINYASR_LANGS` | `en` | the language when a request names none; one code of the pack (`en`, `ru`, `uk`) |
-| `TINYASR_THREADS` | `min(4, CPUs)` | threads of the library (4 is about 2× faster than 1 on Apple Silicon) |
+| `TINYASR_INSTANCES` | `1` | copies of the model in the worker, 1–4: how many requests run at once |
+| `TINYASR_THREADS` | `max(1, min(4, CPUs) // instances)` | threads of each instance (4 is about 2× faster than 1 on Apple Silicon). `CPUs` are the machine's: under a container CPU limit set this yourself |
 | `TINYASR_BEAM` | `4` | beam width; `1` is greedy |
 | `TINYASR_HOME` | `.tinyasr/` | where `make tinyasr` installs; `TINYASR_LIB`, `TINYASR_MODEL`, `TINYASR_VAD` override single files |
 
 Languages. TinyASR silently ignores a language its pack lacks and then recognizes in all of the pack's languages, and its choice between several languages is not reliable: given `en,ru`, a Russian clip came back as English gibberish, and given `ru,uk` it chose `uk`. So the engine takes exactly one language, rejects a code the pack does not have before the run, and fails if TinyASR reports another language after it. On load it transcribes two seconds of silence and expects an empty answer.
 
-Risk: the library is built with `panic = "abort"`, as upstream builds it. A bug inside it ends the whole worker process instead of raising an exception; go-stt sees the worker drop and must restart it. Other engines in the same worker go down with it.
+Risk: the library is built with `panic = "abort"`, as upstream builds it. A bug inside it ends the whole worker process instead of raising an exception; go-stt sees the worker drop and must restart it. The other instances of the pool and other engines in the same worker go down with it.
 
 Measured on Apple Silicon (M-series, 12 cores), public clips only: 40 LibriSpeech test-clean utterances (276 s, EN) and 30 Golos crowd clips (133 s, RU); RTF is processing time / audio time, after one warm-up call.
 
@@ -138,6 +154,20 @@ curl -X POST localhost:8090/transcribe -H 'content-type: application/json' \
 
 `uv sync` keeps only the extras you name, so combine them in one call (`make sync-mlx` alone removes Parakeet). With go-stt cloned next to this repo, `make up` there runs this worker in the background, and `make dev` in the foreground.
 
+## Worker image
+
+```bash
+make image             # linux/amd64, tagged py-stt-worker:<commit>
+docker run --rm -p 127.0.0.1:8090:8090 -e TINYASR_INSTANCES=2 py-stt-worker:$(git rev-parse HEAD)
+```
+
+**Build it locally and never push it to a registry.** The image holds GPL-3.0-or-later parts (the TinyASR library and models), which this repository does not distribute.
+
+- Python dependencies come from `uv.lock` without the MLX extras, so TinyASR is the only real local engine inside. `native/tinyasr/install.sh` builds the library and fetches the models with its pins and sha256 checks. Base images are pinned by digest; `ffmpeg` is Debian's package.
+- It runs as a non-root user, downloads nothing at run time, loads TinyASR at start (`STT_PRELOAD=tinyasr`) and checks its own `/health`. Uploaded audio goes to `/tmp` for the time of the request.
+- **The worker has no authentication** and listens on all interfaces of its container. Do not publish the port beyond loopback: only go-stt should reach it.
+- A bug inside TinyASR ends the process, so run it with a restart policy.
+
 ## Parallel sessions
 
 `.wt.conf` prepares worktrees made by `wt` ([agent-harness](https://github.com/selivanov-tech/agent-harness)): a new worktree gets its own `.venv` through `uv sync --frozen --extra mlx --extra parakeet` (the uv cache makes it fast) and a copy of `.env`. `.venv` is not cloned from the main checkout, because its scripts hold the main checkout's absolute paths. A worker from a worktree needs its own port: `WORKER_PORT=8091 make worker`, or go-stt's `PY_STT=<worktree> WORKER_PORT=8091 ADDR=127.0.0.1:8081 make up`.
@@ -150,7 +180,7 @@ make lint        # ruff check + format check
 make typecheck   # mypy (check_untyped_defs)
 ```
 
-Tests cover the engine registry, `build_engine` and `catalog` statuses (Parakeet is real, cloud engines are stubs), TinyASR with a fake library (pieces → segments, language checks before and after the run, the silence self-check, `not installed`) and against the real library on a LibriSpeech clip when `make tinyasr` and `make tinyasr-sample` have run (skipped otherwise, as in CI), Parakeet `<unk>` cleanup and the STFT tail guard (the MLX check runs only where MLX is installed), the worker (health with catalog, mock transcribe with segments and duration, stub → 501, SSRF guard), `compare` in process (transcript files, agreement table, a failing engine), manifest parsing, metrics and normalisation. CI ([`ci.yml`](.github/workflows/ci.yml)) runs ruff, mypy and pytest with `uv sync --frozen` on every push and pull request.
+Tests cover the engine pool with fake engines (requests side by side, the next one waiting, a failed request freeing its instance), the audio cap, the load test against a fake service, the engine registry, `build_engine` and `catalog` statuses (Parakeet is real, cloud engines are stubs), TinyASR with a fake library (pieces → segments, language checks before and after the run, the silence self-check, `not installed`) and against the real library on a LibriSpeech clip when `make tinyasr` and `make tinyasr-sample` have run (skipped otherwise, as in CI), Parakeet `<unk>` cleanup and the STFT tail guard (the MLX check runs only where MLX is installed), the worker (health with catalog, mock transcribe with segments and duration, stub → 501, SSRF guard), `compare` in process (transcript files, agreement table, a failing engine), manifest parsing, metrics and normalisation. CI ([`ci.yml`](.github/workflows/ci.yml)) runs ruff, mypy and pytest with `uv sync --frozen` on every push and pull request.
 
 ## Roadmap
 
