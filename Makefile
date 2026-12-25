@@ -67,7 +67,7 @@ compare:
 
 load-test:
 	@test -n "$(FILES)" || { echo "usage: make load-test FILES='<files>' [LEVELS=1,2,4,8] [STT_LANG=ru] [STT_URL=...]"; exit 2; }
-	.venv/bin/python -m stt_eval.loadtest $(FILES) --url $(STT_URL) --levels $(LEVELS) \
+	@.venv/bin/python -m stt_eval.loadtest $(FILES) --url $(STT_URL) --levels $(LEVELS) \
 		$(if $(STT_LANG),--language $(STT_LANG))
 
 tinyasr:
