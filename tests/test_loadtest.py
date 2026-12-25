@@ -9,6 +9,7 @@ from stt_eval import loadtest
 from stt_eval.loadtest import Reply, summarize
 
 SECRET = "words nobody may store"
+TOKEN = "test-token-123"
 
 
 class FakeService(ThreadingHTTPServer):
@@ -18,6 +19,7 @@ class FakeService(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.statuses: list[int] = []
         self.requests: list[dict] = []
+        self.authorization: list[str | None] = []
         self.running = self.most_running = 0
         self.lock = threading.Lock()
 
@@ -33,6 +35,7 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
             self.server.requests.append({"path": self.path, **body})
+            self.server.authorization.append(self.headers["Authorization"])
             self.server.running += 1
             self.server.most_running = max(self.server.most_running, self.server.running)
             status = self.server.statuses.pop(0) if self.server.statuses else 200
@@ -48,7 +51,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def service():
+def service(monkeypatch):
+    monkeypatch.delenv("STT_TOKEN", raising=False)
     with FakeService() as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield server
@@ -99,6 +103,34 @@ def test_nothing_private_is_stored_or_printed(service, clips, tmp_path, capsys):
     assert sorted(p.name for p in out.iterdir()) == ["results.json", "summary.md"]
     for private in (SECRET, "private-name", "YXVkaW8=", service.url):
         assert private not in written
+
+
+@pytest.mark.parametrize("statuses", [[], [200, 401], [401]])
+def test_the_token_is_sent_and_never_shown(service, clips, tmp_path, monkeypatch, capsys, statuses):
+    monkeypatch.setenv("STT_TOKEN", TOKEN)
+    service.statuses = statuses
+    out = tmp_path / "out"
+    loadtest.main([*clips, "--url", service.url, "--levels", "1", "--out", str(out)])
+
+    assert set(service.authorization) == {f"Bearer {TOKEN}"}
+    shown = capsys.readouterr()
+    written = "".join(p.read_text() for p in out.iterdir()) if out.exists() else ""
+    assert TOKEN not in shown.out + shown.err + written
+
+
+def test_no_token_no_header(service, clips, tmp_path):
+    loadtest.main([*clips, "--url", service.url, "--levels", "1", "--out", str(tmp_path / "o")])
+    assert set(service.authorization) == {None}
+
+
+def test_a_token_that_breaks_the_header_is_refused_without_showing_it(
+    service, clips, monkeypatch, capsys
+):
+    monkeypatch.setenv("STT_TOKEN", f"{TOKEN}\n{TOKEN}")
+    with pytest.raises(SystemExit):
+        loadtest.main([*clips, "--url", service.url])
+    assert TOKEN not in capsys.readouterr().err
+    assert service.requests == []
 
 
 def test_a_failed_warm_up_measures_nothing(clips, tmp_path, capsys):

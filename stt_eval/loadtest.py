@@ -1,19 +1,24 @@
 """Send recordings to a go-stt service at several concurrency levels and time it.
 
-The output holds numbers only. Transcripts, file names, error texts and the service URL
-are never written: the recordings may be private, and an error can quote them.
+The output holds numbers only. Transcripts, file names, error texts, the service URL and
+the token are never written: the recordings may be private, and an error can quote them.
+
+STT_TOKEN, when set, is sent as `Authorization: Bearer <token>`. It is an environment
+variable and not an option, so that it stays out of the process list and shell history.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import json
+import os
 import statistics
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,19 +80,24 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"audio file {index} is missing or has no readable duration")
         clips.append(Clip(base64.b64encode(path.read_bytes()).decode(), duration))
 
+    token = os.getenv("STT_TOKEN", "").strip()
+    if not (token.isascii() and token.isprintable()):
+        parser.error("STT_TOKEN has characters an HTTP header cannot carry")
     url = args.url.rstrip("/") + "/v1/transcribe"
     options = {"engine": args.engine, "language": args.language}
     fields = {key: value for key, value in options.items() if value}
 
+    send = functools.partial(_send, url, fields=fields, timeout=args.timeout, token=token)
+
     # the first request may load the model: keep that out of the numbers
-    warmup = _send(url, clips[0], fields, args.timeout)
+    warmup = send(clips[0])
     if warmup.outcome != "ok":
         print(f"warm-up request got {warmup.status}: nothing measured")
         return 1
 
     rows = []
     for level in levels:
-        rows.append(run_level(url, clips, level, args.repeat, fields, args.timeout))
+        rows.append(run_level(send, clips, level, args.repeat))
         print(_line(rows[-1]), flush=True)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -101,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run_level(
-    url: str, clips: Sequence[Clip], level: int, repeat: int, fields: dict, timeout: float
+    send: Callable[[Clip], Reply], clips: Sequence[Clip], level: int, repeat: int
 ) -> dict:
     """Keep `level` requests in flight until the list is sent `repeat` times."""
     batch = list(clips) * repeat
@@ -109,7 +119,7 @@ def run_level(
         batch += clips
     started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=level) as pool:
-        replies = list(pool.map(lambda clip: _send(url, clip, fields, timeout), batch))
+        replies = list(pool.map(send, batch))
     return summarize(level, replies, time.perf_counter() - started)
 
 
@@ -152,11 +162,18 @@ def render_summary(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _send(url: str, clip: Clip, fields: dict, timeout: float) -> Reply:
+def _send(url: str, clip: Clip, *, fields: dict, timeout: float, token: str = "") -> Reply:
+    def authorize(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        if token:
+            request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
     body = {"audio_base64": clip.audio_base64, **fields}
     started = time.perf_counter()
     try:
-        status = str(requests.post(url, json=body, timeout=timeout).status_code)
+        # auth=, not headers=: a matching ~/.netrc entry would replace the header
+        response = requests.post(url, json=body, timeout=timeout, auth=authorize)
+        status = str(response.status_code)
     except requests.RequestException as exc:
         status = type(exc).__name__  # the message would name the service
     return Reply(status, time.perf_counter() - started, clip.duration_s)

@@ -45,10 +45,10 @@ The same engine code serves the worker and the eval, so the model that wins the 
 - `GET /health` → registered engines, which ones are loaded, `catalog` with each engine's status, and `pools`: for each pooled engine, its loaded `instances` (0 until it loads) and how many are `busy`.
 - `GET /version` → `{commit, build_time}` from `APP_VERSION` and `BUILD_TIME`, which the image bakes in (`unknown` otherwise).
 - `POST /transcribe` with `{engine, model?, language?, audio_path | audio_url}` → `{text, engine, model, latency_ms, detected_language, audio_duration_s, cost_usd, segments}`. `audio_duration_s` comes from `ffprobe` (`null` without it); `latency_ms` counts inference only, not the wait for the lock; `cost_usd` is `null` for local engines.
-- Engines are **cached by spec**: a model loads once and is reused; naming the default model is the same as naming none. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
+- Engines are **cached by spec**: a model loads once and is reused, however the request names it: `tinyasr`, `tinyasr` with `model: en-ru-uk` and `tinyasr:en-ru-uk` are one. Two different models in one request → `400`. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
 - **TinyASR is the exception**: it has a pool of `TINYASR_INSTANCES` instances (1–4, default 1), each with its own loaded model. A request takes a free instance, the others wait; the global lock is not involved. All instances load together.
 - `STT_PRELOAD` (comma list, e.g. `tinyasr`) loads engines at start instead of at first use; an engine that fails to load stops the start.
-- `STT_MAX_AUDIO_SECONDS` (default: no cap) refuses longer audio with `413` before any transcription. The length is measured by decoding, up to one second past the cap, because a header can be missing or wrong; audio that cannot be decoded gets `400`.
+- `STT_MAX_AUDIO_SECONDS` (default: no cap) refuses longer audio with `413` before any transcription. The length is the number of decoded samples, counted up to one second past the cap, because headers and timestamps can be wrong; audio that cannot be decoded gets `400`.
 - `audio_url` (http/https) is downloaded to a temp file and deleted after the call. An **SSRF guard** resolves the host first and rejects loopback, private, link-local, reserved and multicast addresses (cloud metadata included).
 - Error mapping: engine load failure → `400`, stub engine → `501`, transcription failure → `500`.
 - `audio_base64` (inline audio, up to 32 MiB decoded, the same cap as go-stt's request) is written to a temp file and deleted after the call; ffmpeg detects the format from the content. Invalid base64 → `400`, too large → `413`. This is how a live voice bot (Pipecat) sends each phrase.
@@ -93,7 +93,8 @@ make load-test FILES="a.ogg b.ogg" LEVELS=1,2,4,8 STT_LANG=ru STT_URL=http://127
 
 - Sends the files to go-stt's `/v1/transcribe` as `audio_base64`, keeping 1, 2, 4 and 8 requests in flight, after one warm-up request that is not counted. A list shorter than the level is repeated.
 - Per level: median and worst latency, audio seconds processed per wall second, and counts of `ok`, `refused` (429 and 503: the service is full) and `failed` (everything else, with the statuses listed).
-- Writes `results.json` and `summary.md` to `runs/loadtest/<time>/` (git-ignored). Numbers only: no transcripts, file names, error texts or service address.
+- Writes `results.json` and `summary.md` to `runs/loadtest/<time>/` (git-ignored). Numbers only: no transcripts, file names, error texts, service address or token.
+- `STT_TOKEN` in the environment, if set, is sent as `Authorization: Bearer <token>`; it is never printed or written.
 
 ## TinyASR
 
