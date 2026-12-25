@@ -2,12 +2,14 @@ import base64
 import io
 import os
 import shutil
+import subprocess
 import wave
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from stt_engines import tinyasr_engine
 from stt_engines.media import measured_audio_s
 from stt_worker import app as worker
 from stt_worker.app import _check_public_url, app
@@ -85,6 +87,33 @@ def test_measuring_ignores_the_header_and_stops_after_the_limit(tmp_path):
     clip.write_bytes(data)
     assert measured_audio_s(str(clip), 60) == pytest.approx(30, abs=0.01)
     assert measured_audio_s(str(clip), 5) == pytest.approx(6, abs=0.01)
+
+
+@pytest.fixture(params=["pcm_s16le.mka", "aac.mp4"])
+def gap_clip(request, tmp_path):
+    """30 s of audio whose timestamps jump almost three hours ahead after the first second."""
+    source, clip = tmp_path / "source.wav", tmp_path / f"gap.{request.param}"
+    source.write_bytes(_wav(30))
+    jump = "asetpts='if(gt(T,1),PTS+10000/TB,PTS)'"
+    codec = request.param.split(".")[0]
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", source, "-af", jump, "-c:a", codec, clip], check=True
+    )
+    return clip
+
+
+@needs_ffmpeg
+def test_a_gap_in_the_timestamps_does_not_get_past_the_cap(monkeypatch, runs, gap_clip):
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "15")
+    assert _post_inline(gap_clip.read_bytes()).status_code == 413
+    assert runs == []
+
+
+@needs_ffmpeg
+def test_the_measured_length_is_what_tinyasr_decodes(gap_clip):
+    samples = len(tinyasr_engine._decode(str(gap_clip))) / 4
+    assert samples / 16000 == pytest.approx(30, abs=0.1)
+    assert measured_audio_s(str(gap_clip), 60) == samples / 16000
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "nan", "inf", "ten"])

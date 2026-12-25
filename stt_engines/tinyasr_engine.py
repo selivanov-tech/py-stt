@@ -19,14 +19,13 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from .base import Segment, STTEngine, Transcript
+from .media import PCM_SAMPLE_RATE, pcm_command
 
-_SAMPLE_RATE = 16000
 _ERR_LEN = 512
 _MAX_INSTANCES = 4
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -144,7 +143,7 @@ class TinyASREngine(STTEngine):
 
     def _self_check(self) -> None:
         """Two seconds of silence must come back empty, in the requested language."""
-        segments, _ = self._run(bytes(4 * 2 * _SAMPLE_RATE), self._language(None))
+        segments, _ = self._run(bytes(4 * 2 * PCM_SAMPLE_RATE), self._language(None))
         if segments:
             raise RuntimeError(f"tinyasr self-check: silence gave text {segments[0].text!r}")
 
@@ -163,18 +162,8 @@ def _segment(words: list[dict]) -> Segment | None:
 
 def _decode(path: str) -> bytes:
     """Any audio or video → raw float32 PCM, 16 kHz mono, which is what TinyASR reads."""
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise RuntimeError("ffmpeg is required to decode audio for tinyasr")
-    return subprocess.run(
-        [
-            ffmpeg, "-v", "error", "-nostdin", "-i", path,
-            "-ac", "1", "-ar", str(_SAMPLE_RATE), "-f", "f32le", "-",
-        ],
-        check=True,
-        capture_output=True,
-        timeout=3600,
-    ).stdout  # fmt: skip
+    # the command STT_MAX_AUDIO_SECONDS is measured with: the cap holds for what runs here
+    return subprocess.run(pcm_command(path), check=True, capture_output=True, timeout=3600).stdout
 
 
 def _default_threads(instances: int) -> int:
