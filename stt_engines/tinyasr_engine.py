@@ -19,15 +19,19 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from .base import Segment, STTEngine, Transcript
+from .media import PCM_SAMPLE_RATE, pcm_command
 
-_SAMPLE_RATE = 16000
 _ERR_LEN = 512
+_MAX_INSTANCES = 4
+# A name, never a path. Lower case only: on a case-insensitive disk EN-RU-UK is the same
+# file under another name, and the worker keeps one pool per name.
+_MODEL_NAME = re.compile(r"[a-z0-9_-]+")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -53,13 +57,25 @@ class TinyASREngine(STTEngine):
     default_model = "en-ru-uk"
     languages = "en-ru-uk pack: en, ru, uk (exactly one per request)"
     requirements = "make tinyasr  (Rust; downloads GPL-3.0 models into .tinyasr/)"
+    # each instance has its own model handle and threads; ctypes releases the GIL during a
+    # call, and the library shares nothing but a mutex-guarded pool of scratch buffers
+    pooled = True
 
     @classmethod
     def installed(cls) -> bool:
         return all(p.is_file() for p in (_lib_path(), _model_path(cls.default_model), _vad_path()))
 
+    @classmethod
+    def pool_size(cls) -> int:
+        raw = os.getenv("TINYASR_INSTANCES", "").strip() or "1"
+        if not raw.isdecimal() or not 1 <= int(raw) <= _MAX_INSTANCES:
+            raise ValueError(f"TINYASR_INSTANCES must be 1 to {_MAX_INSTANCES}, got {raw!r}")
+        return int(raw)
+
     def __init__(self, model: str | None = None):
         super().__init__(model)
+        if not _MODEL_NAME.fullmatch(self.model):
+            raise ValueError(f"{self.model!r} is not a TinyASR model name, e.g. en-ru-uk")
         paths = (_lib_path(), _model_path(self.model), _vad_path())
         for path in paths:
             if not path.is_file():
@@ -73,7 +89,9 @@ class TinyASREngine(STTEngine):
         if not self._models:
             reason = err.value.decode(errors="replace")
             raise RuntimeError(f"tinyasr could not load {model_path.name}: {reason}")
-        self._lib.tinyasr_set_threads(self._models, _env_int("TINYASR_THREADS", _default_threads()))
+        self._lib.tinyasr_set_threads(
+            self._models, _env_int("TINYASR_THREADS", _default_threads(self.pool_size()))
+        )
         self._beam = _env_int("TINYASR_BEAM", 4)
         self.model_languages = [
             (self._lib.tinyasr_lang(self._models, i) or b"").decode()
@@ -131,7 +149,7 @@ class TinyASREngine(STTEngine):
 
     def _self_check(self) -> None:
         """Two seconds of silence must come back empty, in the requested language."""
-        segments, _ = self._run(bytes(4 * 2 * _SAMPLE_RATE), self._language(None))
+        segments, _ = self._run(bytes(4 * 2 * PCM_SAMPLE_RATE), self._language(None))
         if segments:
             raise RuntimeError(f"tinyasr self-check: silence gave text {segments[0].text!r}")
 
@@ -150,23 +168,14 @@ def _segment(words: list[dict]) -> Segment | None:
 
 def _decode(path: str) -> bytes:
     """Any audio or video → raw float32 PCM, 16 kHz mono, which is what TinyASR reads."""
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise RuntimeError("ffmpeg is required to decode audio for tinyasr")
-    return subprocess.run(
-        [
-            ffmpeg, "-v", "error", "-nostdin", "-i", path,
-            "-ac", "1", "-ar", str(_SAMPLE_RATE), "-f", "f32le", "-",
-        ],
-        check=True,
-        capture_output=True,
-        timeout=3600,
-    ).stdout  # fmt: skip
+    # the command STT_MAX_AUDIO_SECONDS is measured with: the cap holds for what runs here
+    return subprocess.run(pcm_command(path), check=True, capture_output=True, timeout=3600).stdout
 
 
-def _default_threads() -> int:
-    # the library's own measurements: about 2x on files with 4 threads on Apple Silicon
-    return min(4, os.cpu_count() or 1)
+def _default_threads(instances: int) -> int:
+    # the library's own measurements: about 2x on files with 4 threads on Apple Silicon.
+    # Instances share those threads, so more of them do not take more of the machine.
+    return max(1, min(4, os.cpu_count() or 1) // instances)
 
 
 def _env_int(name: str, default: int) -> int:

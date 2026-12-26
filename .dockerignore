@@ -1,0 +1,13 @@
+# Only what the Dockerfile copies: recordings, transcripts (runs/), .env and the local
+# .tinyasr/ never enter the build context.
+*
+!pyproject.toml
+!uv.lock
+!stt_engines/*.py
+!stt_worker/*.py
+!native/tinyasr/Cargo.toml
+!native/tinyasr/Cargo.lock
+!native/tinyasr/install.sh
+!native/tinyasr/rust-toolchain.toml
+!native/tinyasr/tinyasr.lock
+!native/tinyasr/src/lib.rs

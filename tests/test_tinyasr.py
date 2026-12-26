@@ -1,12 +1,15 @@
 import json
 import shutil
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.testclient import TestClient
 
 from stt_engines import build_engine, engine_status
 from stt_engines import tinyasr_engine as tinyasr
 from stt_engines.tinyasr_engine import TinyASREngine
+from stt_worker import app as worker
 
 
 class FakeLib:
@@ -68,8 +71,8 @@ def home(tmp_path, monkeypatch):
         (tmp_path / name).write_bytes(b"x")
     (tmp_path / "models/silero_vad.onnx").write_bytes(b"vad")
     monkeypatch.setenv("TINYASR_HOME", str(tmp_path))
-    for name in ("TINYASR_LIB", "TINYASR_MODEL", "TINYASR_VAD", "TINYASR_LANGS"):
-        monkeypatch.delenv(name, raising=False)
+    for name in ("LIB", "MODEL", "VAD", "LANGS", "THREADS", "INSTANCES"):
+        monkeypatch.delenv(f"TINYASR_{name}", raising=False)
     monkeypatch.setattr(tinyasr, "_decode", lambda path: struct.pack("<4f", 0.1, -0.2, 0.3, 0.0))
     return tmp_path
 
@@ -113,6 +116,50 @@ def test_language_comes_from_the_request_then_env(home, monkeypatch):
     assert engine.transcribe("clip.wav").language == "uk"
     assert [(langs, beam) for _, langs, beam in lib.files[1:]] == [(b"ru", 1), (b"uk", 1)]
     assert lib.threads == 3
+
+
+@pytest.mark.parametrize(
+    ("cpus", "instances", "threads"),
+    [(12, "", 4), (12, "1", 4), (12, "2", 2), (12, "3", 1), (12, "4", 1), (2, "1", 2), (1, "4", 1)],
+)
+def test_default_threads_are_shared_between_instances(home, monkeypatch, cpus, instances, threads):
+    monkeypatch.setattr(tinyasr.os, "cpu_count", lambda: cpus)
+    monkeypatch.setenv("TINYASR_INSTANCES", instances)
+    lib = FakeLib()
+    _engine(monkeypatch, lib)
+    assert lib.threads == threads
+    assert TinyASREngine.pool_size() == int(instances or 1)
+
+
+def test_threads_setting_overrides_the_default(home, monkeypatch):
+    monkeypatch.setenv("TINYASR_INSTANCES", "4")
+    monkeypatch.setenv("TINYASR_THREADS", "3")
+    lib = FakeLib()
+    _engine(monkeypatch, lib)
+    assert lib.threads == 3
+
+
+@pytest.mark.parametrize("value", ["0", "5", "-1", "two"])
+def test_instances_outside_1_to_4_are_an_error(monkeypatch, value):
+    monkeypatch.setenv("TINYASR_INSTANCES", value)
+    with pytest.raises(ValueError, match="TINYASR_INSTANCES"):
+        TinyASREngine.pool_size()
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["./en-ru-uk", "../models/en-ru-uk", "x/../en-ru-uk", "..\\en-ru-uk", "EN-RU-UK", "a\n"],
+)
+def test_a_model_name_is_never_a_path(home, monkeypatch, model):
+    # each of these could open the file of the default model under another cache key
+    monkeypatch.setattr(tinyasr, "_open_library", lambda path: FakeLib())
+    monkeypatch.setattr(worker, "_cache", {})
+    client = TestClient(worker.app)
+    for body in ({"engine": "tinyasr", "model": model}, {"engine": f"tinyasr:{model}"}):
+        r = client.post("/transcribe", json={**body, "audio_path": "x.wav"})
+        assert r.status_code == 400
+        assert "is not a TinyASR model name" in r.json()["detail"]
+    assert client.get("/health").json()["loaded"] == []
 
 
 def test_default_language_is_english(home, monkeypatch):
@@ -187,3 +234,16 @@ def test_real_library_on_a_librispeech_clip():
     assert 0 <= out.segments[0].start < out.segments[-1].end <= 10.5
     with pytest.raises(ValueError):
         engine.transcribe(str(_SAMPLE), "de")
+
+
+@pytest.mark.skipif(
+    not (TinyASREngine.installed() and _SAMPLE.is_file() and shutil.which("ffmpeg")),
+    reason="needs make tinyasr, make tinyasr-sample and ffmpeg",
+)
+def test_real_instances_give_the_same_text_in_parallel(monkeypatch):
+    monkeypatch.setenv("TINYASR_INSTANCES", "2")
+    engines = [build_engine("tinyasr") for _ in range(TinyASREngine.pool_size())]
+    alone = engines[0].transcribe(str(_SAMPLE), "en")
+    with ThreadPoolExecutor(2) as pool:
+        together = list(pool.map(lambda e: e.transcribe(str(_SAMPLE), "en"), engines))
+    assert together == [alone, alone]

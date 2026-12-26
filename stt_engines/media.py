@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,10 @@ from pathlib import Path
 # call recording to it loses nothing the model would have used.
 _UPLOAD_SAMPLE_RATE = 16000
 _UPLOAD_BITRATE = "32k"
+
+PCM_SAMPLE_RATE = 16000
+_PCM_SAMPLE_BYTES = 4  # float32
+_MEASURE_TIMEOUT_S = 600
 
 
 def audio_duration_s(path: str) -> float | None:
@@ -31,6 +36,48 @@ def audio_duration_s(path: str) -> float | None:
         return round(float(out.stdout.strip()), 2)
     except (subprocess.SubprocessError, ValueError):
         return None
+
+
+def pcm_command(path: str) -> list[str]:
+    """ffmpeg: any audio or video → raw float32 PCM, PCM_SAMPLE_RATE mono, on stdout."""
+    return [
+        _ffmpeg(), "-v", "error", "-nostdin", "-i", path,
+        "-ac", "1", "-ar", str(PCM_SAMPLE_RATE), "-f", "f32le", "-",
+    ]  # fmt: skip
+
+
+def measured_audio_s(path: str, stop_after_s: float) -> float:
+    """Seconds of audio in the file: its decoded samples, counted. Not the header, which can
+    be missing or wrong, and not the timestamps, which can jump. An engine that decodes
+    with the same pcm_command gets exactly as many samples.
+
+    Decoding stops one second past stop_after_s, so a very long file costs no more than
+    one at the limit. Raises subprocess.SubprocessError when ffmpeg cannot decode it."""
+    enough = int((stop_after_s + 1) * PCM_SAMPLE_RATE) * _PCM_SAMPLE_BYTES
+    command = pcm_command(path)
+    size = 0
+    timed_out = threading.Event()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+
+        def give_up() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(_MEASURE_TIMEOUT_S, give_up)
+        timer.start()
+        try:
+            while size < enough and (chunk := proc.stdout.read(min(1 << 16, enough - size))):
+                size += len(chunk)
+        finally:
+            timer.cancel()
+            if size >= enough:
+                proc.kill()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(command, _MEASURE_TIMEOUT_S)
+    if size < enough and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, command)
+    return size / _PCM_SAMPLE_BYTES / PCM_SAMPLE_RATE
 
 
 @dataclass
@@ -101,7 +148,7 @@ def time_slices(path: str, chunk_s: float) -> Iterator[list[UploadPart]]:
 def _ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe is None:
-        raise RuntimeError("ffmpeg is required to fit audio into the provider's size limit")
+        raise RuntimeError("ffmpeg is required to decode audio")
     return exe
 
 
