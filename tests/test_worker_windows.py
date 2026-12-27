@@ -2,6 +2,7 @@
 
 import base64
 import shutil
+import subprocess
 import wave
 
 import pytest
@@ -150,3 +151,76 @@ def test_a_window_ends_before_the_cap(clip, windows, monkeypatch):
     assert _post(clip, offset_s=4, duration_s=5).status_code == 200
     assert _post(clip, offset_s=4.5, duration_s=5).status_code == 413
     assert len(windows) == 1
+
+
+# --- limits of a call and of the folder ---
+
+
+def test_a_call_without_a_window_has_its_own_cap(clip, windows, monkeypatch):
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "100")
+    monkeypatch.setenv("STT_MAX_CALL_SECONDS", "5")
+    r = _post(clip)
+    assert (r.status_code, r.json()["detail"]) == (413, "audio is longer than 5 seconds")
+    assert _post(clip, offset_s=0, duration_s=10).status_code == 200
+    assert client.post("/length", json={"audio_path": str(clip)}).status_code == 200
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "3")  # the smaller of the two counts
+    assert _post(clip).json()["detail"] == "audio is longer than 3 seconds"
+
+
+@pytest.mark.parametrize("name", ["STT_MAX_CALL_SECONDS", "STT_AUDIO_ROOT"])
+def test_a_wrong_setting_stops_the_start(monkeypatch, name):
+    monkeypatch.setenv(name, "nowhere")
+    with pytest.raises(ValueError, match=name), TestClient(app):
+        pass
+
+
+def test_only_files_of_the_audio_folder(clip, folder, tmp_path, windows, monkeypatch):
+    outside = tmp_path / "audio-of-others"  # its name begins like the folder's
+    outside.mkdir()
+    shutil.copy(clip, outside / "clip")
+    (folder / "link").symlink_to(outside / "clip")
+    monkeypatch.setenv("STT_AUDIO_ROOT", str(folder))
+
+    refused = (
+        outside / "clip",
+        outside / "none",
+        folder / "../audio-of-others/clip",
+        folder / "link",
+    )
+    for path in (*refused, "clip", folder):
+        for r in (
+            _post(path),
+            _post(path, offset_s=0, duration_s=5),
+            client.post("/length", json={"audio_path": str(path)}),
+        ):
+            assert (r.status_code, r.json()["detail"]) == (
+                403,
+                "audio_path is outside the audio folder",
+            )
+    assert windows == []
+    assert _post(clip).status_code == 200
+    assert _post(clip, offset_s=0, duration_s=5).status_code == 200
+
+
+def test_a_playlist_does_not_open_the_recording_beside_it(clip, folder, windows, monkeypatch):
+    playlist = folder / "playlist"
+    playlist.write_text("ffconcat version 1.0\nfile clip\n")
+    assert _post(playlist, offset_s=0, duration_s=5).status_code == 200  # what ffmpeg does
+    monkeypatch.setenv("STT_AUDIO_ROOT", str(folder))
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "100")
+    assert _post(playlist, offset_s=0, duration_s=5).status_code == 400
+    assert _post(playlist).status_code == 400
+    assert client.post("/length", json={"audio_path": str(playlist)}).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "name", ["a.ogg", "a.mp3", "a.m4a", "a.mp4", "a.aac", "a.webm", "a.mka", "a.flac", "a.wma"]
+)
+def test_formats_people_send_are_open_in_the_folder(clip, folder, windows, monkeypatch, name):
+    monkeypatch.setenv("STT_AUDIO_ROOT", str(folder))
+    codec = ["-ar", "48000", *(["-c:a", "libopus"] if name.endswith(("ogg", "webm")) else [])]
+    out = folder / name
+    subprocess.run(["ffmpeg", "-v", "error", "-i", clip, *codec, out], check=True)
+    r = client.post("/length", json={"audio_path": str(out)})
+    assert r.status_code == 200 and r.json()["duration_s"] == pytest.approx(10, abs=0.1)
+    assert _post(out, offset_s=2, duration_s=5).status_code == 200

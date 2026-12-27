@@ -31,6 +31,18 @@ _STEP_S = 0.005
 _SEEK_ERROR_S = 0.1
 
 
+# With STT_AUDIO_ROOT set, only these containers are opened. The others that matter are
+# playlists (concat, hls, ...): text files that make ffmpeg read the files they name, and
+# next to a recording lie the recordings of others.
+_FORMATS = (
+    "aac,ac3,aiff,amr,amrnb,amrwb,asf,avi,caf,flac,flv,matroska,mov,mp3,mpeg,mpegts,ogg,w64,wav"
+)
+
+
+def _allowed_formats() -> list[str]:
+    return ["-format_whitelist", _FORMATS] if os.getenv("STT_AUDIO_ROOT", "").strip() else []
+
+
 def audio_duration_s(path: str) -> float | None:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
@@ -41,6 +53,7 @@ def audio_duration_s(path: str) -> float | None:
                 ffprobe,
                 "-v",
                 "error",
+                *_allowed_formats(),
                 "-show_entries",
                 "format=duration",
                 "-of",
@@ -65,7 +78,7 @@ def pcm_command(path: str, *, first_track: bool = False, start_s: float = 0) -> 
     seek = ["-ss", f"{start_s:.6f}"] if start_s else []
     track = ["-map", "0:a:0"] if first_track else []
     return [
-        _ffmpeg(), "-v", "error", "-nostdin",*seek, "-i", path, *track,
+        _ffmpeg(), "-v", "error", "-nostdin", *_allowed_formats(), *seek, "-i", path, *track,
         "-ac", "1", "-ar", str(PCM_SAMPLE_RATE), "-f", "f32le", "-",
     ]  # fmt: skip
 
@@ -165,7 +178,7 @@ def _packet_times(path: str, _size: int, _mtime_ns: int) -> PacketTimes:
         return _NOT_SEEKABLE
     scan = _PacketScan()
     command = [
-        ffprobe, "-v", "error","-select_streams", "a:0",
+        ffprobe, "-v", "error", *_allowed_formats(), "-select_streams", "a:0",
         "-show_entries", "packet=pts_time,duration_time:stream=codec_name:format=start_time",
         "-of", "compact", path,
     ]  # fmt: skip

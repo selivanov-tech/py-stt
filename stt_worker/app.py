@@ -28,7 +28,11 @@ from stt_engines.pool import EnginePool
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Check the settings and load the engines of STT_PRELOAD. A failure stops the start:
     a worker that cannot load its model should not look healthy until the first request."""
-    _max_audio_s()  # a typo in the cap must not wait for the first request
+    # a typo in a setting must not wait for the first request
+    _max_audio_s()
+    _max_call_s()
+    if (root := _audio_root()) and not os.path.isdir(root):
+        raise ValueError("STT_AUDIO_ROOT is not a folder")
     for spec in os.getenv("STT_PRELOAD", "").split(","):
         if spec.strip():
             _pool(_spec(spec.strip()))
@@ -85,6 +89,12 @@ def _max_audio_s() -> float | None:
     return _seconds("STT_MAX_AUDIO_SECONDS")
 
 
+def _max_call_s() -> float | None:
+    """The longest recording a call without a window takes: it is held in memory at once."""
+    caps = [cap for cap in (_seconds("STT_MAX_CALL_SECONDS"), _max_audio_s()) if cap is not None]
+    return min(caps, default=None)
+
+
 def _seconds(name: str) -> float | None:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -96,6 +106,11 @@ def _seconds(name: str) -> float | None:
     if not (math.isfinite(value) and value > 0):
         raise ValueError(f"{name} must be a positive number, got {raw!r}")
     return value
+
+
+def _audio_root() -> str:
+    """STT_AUDIO_ROOT: the only folder audio_path may point into; empty means anywhere."""
+    return os.getenv("STT_AUDIO_ROOT", "").strip()
 
 
 class TranscribeRequest(BaseModel):
@@ -288,8 +303,8 @@ def _unreadable() -> HTTPException:
 
 
 def _check_length(audio: str) -> None:
-    """Refuse audio over STT_MAX_AUDIO_SECONDS before it takes an engine."""
-    limit_s = _max_audio_s()
+    """Refuse audio over the cap of a call before it takes an engine."""
+    limit_s = _max_call_s()
     if limit_s is None:
         return
     try:
@@ -301,9 +316,13 @@ def _check_length(audio: str) -> None:
 
 
 def _local_file(path: str) -> str:
-    """The real path of a recording on this machine. The errors do not repeat the path."""
+    """The real path of a recording on this machine, inside STT_AUDIO_ROOT when that is set.
+    The errors do not repeat the path."""
+    root = _audio_root()
     try:
         real = os.path.realpath(path)
+        if root and not real.startswith(os.path.join(os.path.realpath(root), "")):
+            raise HTTPException(status_code=403, detail="audio_path is outside the audio folder")
         if not stat.S_ISREG(os.stat(real).st_mode):
             raise FileNotFoundError
         with open(real, "rb"):
@@ -318,8 +337,8 @@ def _local_file(path: str) -> str:
 def _resolve_audio(req: TranscribeRequest) -> tuple[str, bool]:
     """Return (path, is_temp); is_temp paths are deleted after transcription."""
     if req.audio_path:
-        # a whole recording keeps the errors of its engine
-        if req.offset_s is not None:
+        # without a folder set, a whole recording keeps the errors of its engine
+        if req.offset_s is not None or _audio_root():
             return _local_file(req.audio_path), False
         return req.audio_path, False
     if req.audio_url:
