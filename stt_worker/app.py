@@ -6,6 +6,7 @@ import ipaddress
 import math
 import os
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -15,10 +16,11 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from stt_engines import ENGINES, build_engine, catalog
-from stt_engines.media import audio_duration_s, measured_audio_s
+from stt_engines.base import PastTheEnd, Transcript, WindowTranscript
+from stt_engines.media import audio_duration_s, measured_audio_s, measured_length
 from stt_engines.pool import EnginePool
 
 
@@ -36,6 +38,8 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="stt model worker", lifespan=_lifespan)
 
 _MAX_INLINE_AUDIO_BYTES = 32 << 20  # matches go-stt's request cap
+# The memory of a window call grows with the window: about 8 MB for two minutes of sound.
+_MAX_WINDOW_S = 600
 
 # Engines are cached by spec so a model loads once and is reused across requests.
 _cache: dict[str, EnginePool] = {}
@@ -77,8 +81,12 @@ def _pool(spec: str) -> EnginePool:
 
 
 def _max_audio_s() -> float | None:
-    """STT_MAX_AUDIO_SECONDS; None means no cap."""
-    raw = os.getenv("STT_MAX_AUDIO_SECONDS", "").strip()
+    """STT_MAX_AUDIO_SECONDS, the longest recording; None means no cap."""
+    return _seconds("STT_MAX_AUDIO_SECONDS")
+
+
+def _seconds(name: str) -> float | None:
+    raw = os.getenv(name, "").strip()
     if not raw:
         return None
     try:
@@ -86,7 +94,7 @@ def _max_audio_s() -> float | None:
     except ValueError:
         value = math.nan
     if not (math.isfinite(value) and value > 0):
-        raise ValueError(f"STT_MAX_AUDIO_SECONDS must be a positive number, got {raw!r}")
+        raise ValueError(f"{name} must be a positive number, got {raw!r}")
     return value
 
 
@@ -97,6 +105,19 @@ class TranscribeRequest(BaseModel):
     audio_path: str | None = None
     audio_url: str | None = None
     audio_base64: str | None = None
+    # A window of the recording in audio_path, in seconds of its decoded sound: both or none.
+    offset_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    duration_s: float | None = Field(default=None, gt=0, le=_MAX_WINDOW_S)
+    seek: bool = True  # what /length answered; false reads the file from its start
+
+
+class LengthRequest(BaseModel):
+    audio_path: str
+
+
+class LengthResponse(BaseModel):
+    duration_s: float
+    seek: bool
 
 
 class SegmentOut(BaseModel):
@@ -115,6 +136,22 @@ class TranscribeResponse(BaseModel):
     audio_duration_s: float | None = None
     cost_usd: float | None = None
     segments: list[SegmentOut] = []
+
+
+class WordOut(BaseModel):
+    start: float
+    end: float
+    text: str
+
+
+class WindowResponse(TranscribeResponse):
+    """The answer to a window. audio_duration_s is the sound the window held; all times count
+    from the start of the recording."""
+
+    offset_s: float
+    duration_s: float
+    end_of_audio: bool
+    words: list[WordOut]
 
 
 # async on purpose: sync routes share a thread pool with the transcriptions, and enough
@@ -142,8 +179,23 @@ async def version():
     }
 
 
-@app.post("/transcribe", response_model=TranscribeResponse)
+@app.post("/length", response_model=LengthResponse)
+def length(req: LengthRequest):
+    """The decoded length of a recording, without recognizing it."""
+    audio = _local_file(req.audio_path)
+    limit_s = _max_audio_s()
+    try:
+        length_s, seek = measured_length(audio, limit_s or _NO_CAP_S)
+    except subprocess.SubprocessError as exc:
+        raise _unreadable() from exc
+    if limit_s is not None and length_s > limit_s:
+        raise _too_long(limit_s)
+    return LengthResponse(duration_s=length_s, seek=seek)
+
+
+@app.post("/transcribe", response_model=TranscribeResponse | WindowResponse)
 def transcribe(req: TranscribeRequest):
+    window = _window(req)
     try:
         spec = _spec(req.engine, req.model)
     except ValueError as exc:
@@ -154,24 +206,35 @@ def transcribe(req: TranscribeRequest):
         raise HTTPException(status_code=400, detail=f"engine '{spec}' load failed: {exc}") from exc
 
     audio, is_temp = _resolve_audio(req)
+    result: Transcript
     try:
-        _check_length(audio)
-        duration_s = audio_duration_s(audio)
+        if window:
+            duration_s = None
+        else:
+            _check_length(audio)
+            duration_s = audio_duration_s(audio)
         with pool.lease() as engine:
             started = time.perf_counter()
-            result = engine.transcribe(audio, req.language)
+            if window:
+                result = engine.transcribe_window(audio, *window, req.language, req.seek)
+            else:
+                result = engine.transcribe(audio, req.language)
             latency_ms = int((time.perf_counter() - started) * 1000)
     except HTTPException:
         raise
     except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except PastTheEnd as exc:
+        raise HTTPException(status_code=416, detail=str(exc)) from exc
     except Exception as exc:
+        if window and isinstance(exc, subprocess.SubprocessError):
+            raise _unreadable() from exc
         raise HTTPException(status_code=500, detail=f"transcription failed: {exc}") from exc
     finally:
         if is_temp:
             _cleanup(audio)
 
-    return TranscribeResponse(
+    answer = TranscribeResponse(
         text=result.text,
         engine=engine.key,
         model=engine.model,
@@ -184,6 +247,44 @@ def transcribe(req: TranscribeRequest):
             for s in result.segments
         ],
     )
+    if window is None:
+        return answer
+    assert isinstance(result, WindowTranscript)
+    return WindowResponse(
+        **{**dict(answer), "audio_duration_s": result.audio_s},
+        offset_s=window[0],
+        duration_s=window[1],
+        end_of_audio=result.end_of_audio,
+        words=[WordOut(start=w.start, end=w.end, text=w.text) for w in result.words],
+    )
+
+
+def _window(req: TranscribeRequest) -> tuple[float, float] | None:
+    """The window of the request, checked against the cap; None for a whole recording."""
+    if req.offset_s is None and req.duration_s is None:
+        return None
+    # Not a pydantic validator: its error would send the whole request back, audio included.
+    if req.offset_s is None or req.duration_s is None:
+        raise HTTPException(status_code=422, detail="offset_s and duration_s belong together")
+    if not req.audio_path or req.audio_url or req.audio_base64:
+        raise HTTPException(status_code=422, detail="a window needs audio_path and no other audio")
+    limit_s = _max_audio_s()
+    if limit_s is not None and req.offset_s + req.duration_s > limit_s + 0.001:
+        raise _too_long(limit_s)
+    return req.offset_s, req.duration_s
+
+
+# measured_audio_s wants a number: a year of audio stands for "no cap"
+_NO_CAP_S = 365 * 24 * 3600
+
+
+def _too_long(limit_s: float) -> HTTPException:
+    return HTTPException(status_code=413, detail=f"audio is longer than {limit_s:g} seconds")
+
+
+def _unreadable() -> HTTPException:
+    # no ffmpeg text: it can quote file metadata
+    return HTTPException(status_code=400, detail="cannot read the audio")
 
 
 def _check_length(audio: str) -> None:
@@ -196,12 +297,30 @@ def _check_length(audio: str) -> None:
     except subprocess.SubprocessError as exc:  # no ffmpeg text: it can quote file metadata
         raise HTTPException(status_code=400, detail="cannot measure the audio length") from exc
     if length_s > limit_s:
-        raise HTTPException(status_code=413, detail=f"audio is longer than {limit_s:g} seconds")
+        raise _too_long(limit_s)
+
+
+def _local_file(path: str) -> str:
+    """The real path of a recording on this machine. The errors do not repeat the path."""
+    try:
+        real = os.path.realpath(path)
+        if not stat.S_ISREG(os.stat(real).st_mode):
+            raise FileNotFoundError
+        with open(real, "rb"):
+            pass
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="audio_path may not be read") from exc
+    except (OSError, ValueError) as exc:  # ValueError: a zero byte in the path
+        raise HTTPException(status_code=404, detail="audio_path does not exist") from exc
+    return real
 
 
 def _resolve_audio(req: TranscribeRequest) -> tuple[str, bool]:
     """Return (path, is_temp); is_temp paths are deleted after transcription."""
     if req.audio_path:
+        # a whole recording keeps the errors of its engine
+        if req.offset_s is not None:
+            return _local_file(req.audio_path), False
         return req.audio_path, False
     if req.audio_url:
         scheme = urlparse(req.audio_url).scheme.lower()
