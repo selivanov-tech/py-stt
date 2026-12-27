@@ -48,10 +48,41 @@ The same engine code serves the worker and the eval, so the model that wins the 
 - Engines are **cached by spec**: a model loads once and is reused, however the request names it: `tinyasr`, `tinyasr` with `model: en-ru-uk` and `tinyasr:en-ru-uk` are one. Two different models in one request → `400`. **One lock covers loading and inference**: local models share one GPU and MLX is not safe to drive from several threads, so concurrent requests run one after another.
 - **TinyASR is the exception**: it has a pool of `TINYASR_INSTANCES` instances (1–4, default 1), each with its own loaded model. A request takes a free instance, the others wait; the global lock is not involved. All instances load together.
 - `STT_PRELOAD` (comma list, e.g. `tinyasr`) loads engines at start instead of at first use; an engine that fails to load stops the start.
-- `STT_MAX_AUDIO_SECONDS` (default: no cap) refuses longer audio with `413` before any transcription. The length is the number of decoded samples, counted up to one second past the cap, because headers and timestamps can be wrong; audio that cannot be decoded gets `400`.
+- `STT_MAX_AUDIO_SECONDS` (default: no cap) is the longest recording. Longer audio is refused with `413` before any transcription. The length is the number of decoded samples, counted up to one second past the cap, because headers and timestamps can be wrong; audio that cannot be decoded gets `400`.
+- `STT_MAX_CALL_SECONDS` (default: the cap above) is the longest recording a call **without a window** takes. Such a call holds the whole decoded sound in memory (230 MB per hour, twice that for a moment), so with a high `STT_MAX_AUDIO_SECONDS` set this one as well.
+- `STT_AUDIO_ROOT` (default: any path) is the only folder `audio_path` may point into, after links are followed; anything else gets `403`. With it set, ffmpeg opens recordings only and no playlists: a playlist is a text file that makes ffmpeg read the files it names.
+- **Long recordings** go window by window, see below.
 - `audio_url` (http/https) is downloaded to a temp file and deleted after the call. An **SSRF guard** resolves the host first and rejects loopback, private, link-local, reserved and multicast addresses (cloud metadata included).
 - Error mapping: engine load failure → `400`, stub engine → `501`, transcription failure → `500`.
 - `audio_base64` (inline audio, up to 32 MiB decoded, the same cap as go-stt's request) is written to a temp file and deleted after the call; ffmpeg detects the format from the content. Invalid base64 → `400`, too large → `413`. This is how a live voice bot (Pipecat) sends each phrase.
+
+#### Windows of a long recording
+
+`POST /transcribe` recognizes a part of the recording in `audio_path` when the request holds a window. The memory of such a call depends on the window, not on the recording. TinyASR can do it; other engines answer `501`.
+
+| Request field | |
+|---|---|
+| `offset_s` | start of the window, in seconds of decoded sound, 0 or more |
+| `duration_s` | its length, up to 600; both fields or none |
+| `seek` | what `/length` answered (default `true`); `false` decodes the file from its start |
+
+The answer is the usual one plus `offset_s` and `duration_s` as asked, `words` (`[{start, end, text}]`) and `end_of_audio` (`true` when no sound follows the window). `words` and `segments` count time from the start of the recording; `audio_duration_s` is the sound the window really held.
+
+`POST /length` with `{audio_path}` → `{duration_s, seek}`: the decoded length, without recognizing anything. `413` when it is over `STT_MAX_AUDIO_SECONDS`.
+
+| Code | When |
+|---|---|
+| `400` | the file cannot be decoded |
+| `403` | `audio_path` is outside `STT_AUDIO_ROOT`, or may not be read |
+| `404` | no such file |
+| `413` | the recording, or the end of the window, is over the cap |
+| `416` | the window starts after the end of the recording |
+| `422` | wrong fields: only one of the two, out of range, or no `audio_path` |
+| `501` | the engine cannot recognize windows |
+
+- **Let neighbours overlap** by 10 s. Words are unreliable in the first 3 s and the last second of a window. Join two windows at a word both of them have, the nearest to the middle of the overlap: the time of one word differs a little between windows (99 % by less than 0.2 s), so a cut at a fixed time loses or doubles words.
+- **A window starts where its samples are.** ffmpeg seeks by timestamps, and these can jump: after an interruption, or by a few milliseconds at every piece a recorder writes. The worker reads the times of all packets once per file (the last 8 files are remembered) and corrects the seek. Where the time starts again in the middle of a file it decodes from the start.
+- The first sound track of a file counts, also in a video.
 
 ### `stt_eval`
 
