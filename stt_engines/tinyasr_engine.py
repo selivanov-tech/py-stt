@@ -20,12 +20,11 @@ import ctypes
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
-from .base import Segment, STTEngine, Transcript
-from .media import PCM_SAMPLE_RATE, pcm_command
+from .base import PastTheEnd, Segment, STTEngine, Transcript, WindowTranscript, Word
+from .media import PCM_SAMPLE_RATE, read_pcm, read_window
 
 _ERR_LEN = 512
 _MAX_INSTANCES = 4
@@ -108,9 +107,38 @@ class TinyASREngine(STTEngine):
 
     def transcribe(self, audio_path: str, language: str | None = None) -> Transcript:
         lang = self._language(language)
-        segments, detected = self._run(_decode(audio_path), lang)
+        pieces, detected = self._recognize(self._open(read_pcm(audio_path), lang), lang)
+        segments = [_segment(piece) for piece in pieces]
         return Transcript(
             text=" ".join(s.text for s in segments), language=detected, segments=segments
+        )
+
+    def transcribe_window(
+        self,
+        audio_path: str,
+        offset_s: float,
+        duration_s: float,
+        language: str | None = None,
+        seek: bool = True,
+    ) -> WindowTranscript:
+        lang = self._language(language)
+        window = read_window(audio_path, offset_s, duration_s, seek)
+        if not window.count and offset_s > 0:
+            raise PastTheEnd("the window starts after the end of the recording")
+        audio_s, ended = window.count / PCM_SAMPLE_RATE, window.ended
+        handle = self._open(window.samples, lang, window.count)
+        del window  # the library has its own copy
+        pieces, detected = self._recognize(handle, lang, offset_s)
+        segments = [_segment(piece) for piece in pieces]
+        return WindowTranscript(
+            text=" ".join(s.text for s in segments),
+            language=detected,
+            segments=segments,
+            words=[
+                Word(round(w.start, 2), round(w.end, 2), w.text) for piece in pieces for w in piece
+            ],
+            audio_s=round(audio_s, 3),
+            end_of_audio=ended,
         )
 
     def _language(self, language: str | None) -> str:
@@ -129,47 +157,57 @@ class TinyASREngine(STTEngine):
             )
         return code
 
-    def _run(self, pcm: bytes, lang: str) -> tuple[list[Segment], str]:
-        n = len(pcm) // 4
-        samples = (ctypes.c_float * n).from_buffer_copy(pcm[: n * 4])
+    def _open(self, samples: ctypes.Array, lang: str, count: int | None = None) -> int:
+        """Hand the sound to the library, which copies it: the caller need not keep it."""
+        n = len(samples) if count is None else count
         handle = self._lib.tinyasr_file_new(self._models, samples, n, lang.encode(), self._beam)
         if not handle:
             raise RuntimeError("tinyasr_file_new returned NULL")
+        return handle
+
+    def _recognize(
+        self, handle: int, lang: str, offset_s: float = 0
+    ) -> tuple[list[list[Word]], str]:
+        """The words of each piece TinyASR cuts the sound into, and the language it reports."""
         try:
-            segments = []
+            pieces = []
             while (piece := self._lib.tinyasr_file_next(handle)) is not None:
-                if segment := _segment(json.loads(piece)):
-                    segments.append(segment)
+                if words := _words(json.loads(piece), offset_s):
+                    pieces.append(words)
             detected = (self._lib.tinyasr_file_lang(handle) or b"").decode().lower()
         finally:
             self._lib.tinyasr_file_free(handle)
         if detected != lang:
             raise RuntimeError(f"tinyasr answered in {detected or 'no language'!r}, not {lang!r}")
-        return segments, detected
+        return pieces, detected
 
     def _self_check(self) -> None:
         """Two seconds of silence must come back empty, in the requested language."""
-        segments, _ = self._run(bytes(4 * 2 * PCM_SAMPLE_RATE), self._language(None))
-        if segments:
-            raise RuntimeError(f"tinyasr self-check: silence gave text {segments[0].text!r}")
+        lang = self._language(None)
+        silence = (ctypes.c_float * (2 * PCM_SAMPLE_RATE))()
+        pieces, _ = self._recognize(self._open(silence, lang), lang)
+        if pieces:
+            raise RuntimeError(
+                f"tinyasr self-check: silence gave text {_segment(pieces[0]).text!r}"
+            )
 
 
-def _segment(words: list[dict]) -> Segment | None:
-    """One piece of tinyasr_file_next: its words, joined, timed by the first and last."""
-    words = [w for w in words if (w.get("text") or "").strip()]
-    if not words:
-        return None
+def _words(piece: list[dict], offset_s: float) -> list[Word]:
+    """One piece of tinyasr_file_next without its blanks, on the clock of the recording."""
+    return [
+        Word(float(w["start"]) + offset_s, float(w["end"]) + offset_s, w["text"].strip())
+        for w in piece
+        if (w.get("text") or "").strip()
+    ]
+
+
+def _segment(words: list[Word]) -> Segment:
+    """The words of one piece, joined, timed by the first and the last."""
     return Segment(
-        start=round(float(words[0]["start"]), 2),
-        end=round(float(words[-1]["end"]), 2),
-        text=" ".join(w["text"].strip() for w in words),
+        start=round(words[0].start, 2),
+        end=round(words[-1].end, 2),
+        text=" ".join(w.text for w in words),
     )
-
-
-def _decode(path: str) -> bytes:
-    """Any audio or video → raw float32 PCM, 16 kHz mono, which is what TinyASR reads."""
-    # the command STT_MAX_AUDIO_SECONDS is measured with: the cap holds for what runs here
-    return subprocess.run(pcm_command(path), check=True, capture_output=True, timeout=3600).stdout
 
 
 def _default_threads(instances: int) -> int:

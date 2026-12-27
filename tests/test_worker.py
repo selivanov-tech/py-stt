@@ -9,8 +9,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from stt_engines import tinyasr_engine
-from stt_engines.media import measured_audio_s
+from stt_engines.media import measured_audio_s, read_pcm
 from stt_worker import app as worker
 from stt_worker.app import _check_public_url, app
 
@@ -111,7 +110,7 @@ def test_a_gap_in_the_timestamps_does_not_get_past_the_cap(monkeypatch, runs, ga
 
 @needs_ffmpeg
 def test_the_measured_length_is_what_tinyasr_decodes(gap_clip):
-    samples = len(tinyasr_engine._decode(str(gap_clip))) / 4
+    samples = len(read_pcm(str(gap_clip)))
     assert samples / 16000 == pytest.approx(30, abs=0.1)
     assert measured_audio_s(str(gap_clip), 60) == samples / 16000
 

@@ -20,6 +20,26 @@ class Transcript:
     cost_usd: float | None = None  # what the provider billed, for paid engines
 
 
+@dataclass
+class Word:
+    start: float  # seconds from the start of the recording
+    end: float
+    text: str
+
+
+@dataclass
+class WindowTranscript(Transcript):
+    """A window of a recording. All times count from the start of the whole recording."""
+
+    words: list[Word] = field(default_factory=list)
+    audio_s: float = 0.0  # seconds of sound the window really held
+    end_of_audio: bool = True  # the recording has no sound after the window
+
+
+class PastTheEnd(ValueError):
+    """The window starts where the recording has no sound any more."""
+
+
 class STTEngine(ABC):
     """One speech-to-text model. Subclasses keep heavy imports inside
     __init__/transcribe so a missing library never breaks the whole tool."""
@@ -52,6 +72,18 @@ class STTEngine(ABC):
 
     @abstractmethod
     def transcribe(self, audio_path: str, language: str | None = None) -> Transcript: ...
+
+    def transcribe_window(
+        self,
+        audio_path: str,
+        offset_s: float,
+        duration_s: float,
+        language: str | None = None,
+        seek: bool = True,
+    ) -> WindowTranscript:
+        """Recognize only [offset_s, offset_s + duration_s) of the recording. The memory a call
+        takes must depend on duration_s, not on the length of the recording."""
+        raise NotImplementedError(f"{self.key} cannot recognize a window of a recording")
 
     @property
     def label(self) -> str:
